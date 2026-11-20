@@ -69,4 +69,8 @@ struct Completion {
     };
 };
 
+// 布局钉死（与 Error 一起）：一个字节的种类加上 Error，按 Error 的对齐取整。
+static_assert(sizeof(Completion) == sizeof(Error) + alignof(Error),
+              "co2::Completion must be an Error plus one alignment unit in both builds");
+
 } // namespace co2

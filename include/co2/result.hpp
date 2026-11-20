@@ -221,4 +221,10 @@ template <> struct Result<void> {
     State state;
 };
 
+// 布局钉死（与 Error 一起）：两种构建下大小相同。
+static_assert(sizeof(Result<int>) == sizeof(Error) + alignof(Error),
+              "co2::Result<int> must be an Error plus one alignment unit in both builds");
+static_assert(sizeof(Result<void>) == sizeof(Error) + alignof(Error),
+              "co2::Result<void> must be an Error plus one alignment unit in both builds");
+
 } // namespace co2

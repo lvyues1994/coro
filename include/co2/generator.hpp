@@ -9,6 +9,7 @@
 
 #include "co2/contract.hpp"
 #include "co2/coroutine.hpp"
+#include "co2/detail/exception_pointer_slot.hpp"
 #include "co2/detail/result_storage.hpp"
 
 // co2：与 std::generator<Ref, V> 同形的同步生成器。
@@ -204,7 +205,15 @@ template <class Ref, class V> struct GeneratorPromise {
     Generator<Ref, V>* owner{}; // 嵌套时：父层 awaiter 里拥有本帧的那个 Generator
 #if CO2_HAS_EXCEPTIONS
     std::exception_ptr error;
+#else
+    // 占位：promise 的布局与开着异常时相同（否则 stored 前移一个指针）。全零即空的
+    // exception_ptr。
+    ExceptionPointerSlot error{};
 #endif
+    static_assert(sizeof(error) == exceptionPointerSize && alignof(decltype(error)) ==
+                                                               alignof(void*),
+                  "GeneratorPromise must have the same layout with and without "
+                  "exceptions");
     ResultStorage<Stored> stored;
 
   private:
