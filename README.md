@@ -322,6 +322,17 @@ Task 在调用线程上内联启动，完成时对称转移到一个不占堆的
 抛出。结果是 `bool` 的根不要直接当条件用：`if (co2::syncWait(task))` 判断的是"有没有
 值"，不是值本身。
 
+`syncWait` 也接受 Task 以外的 awaitable（`whenAll(...)`、`JoinHandle`、自定义
+awaiter），在一个临时 Task 里等待它：
+
+- 结果类型是 `await_resume()` 返回类型 decay 之后的类型：返回 `T const&` 的 awaiter
+  得到 `co2::optional<T>`（值的副本）。
+- 右值 awaitable 被移进临时 Task；**左值 awaitable 按引用等待，等待的是它本身，不是
+  副本**。所以 `co2::syncWait(handle)` 对 move-only 的 `JoinHandle` 也能用，等待之后
+  `handle` 的结果已被取走，与 `co_await handle` 相同。一次性的 awaitable 等待一次之后
+  不能再等待（这一点与 `std::execution::sync_wait` 转发参数的语义一致）。在这之前的
+  版本里，左值会被先拷贝一份再等待，move-only 的左值因此编不过。
+
 ### `spawn` / `JoinHandle<T>`
 
 ```cpp

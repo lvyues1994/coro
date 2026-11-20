@@ -55,6 +55,20 @@ template <class T> struct ResultStorage {
         return *this;
     }
 
+    // 同上，给 await_resume() 返回 T const& 的 awaiter（syncWait 的通用重载会这样用）。
+    template <class U = T,
+              class = typename std::enable_if<std::is_copy_constructible<U>::value>::type>
+    ResultStorage& operator=(T const& value) {
+        if (not engaged) {
+            emplace(value);
+            return *this;
+        }
+        T replacement(value);
+        reset();
+        emplace(std::move(replacement));
+        return *this;
+    }
+
     ResultStorage(ResultStorage const&) = delete;
     ResultStorage& operator=(ResultStorage const&) = delete;
 

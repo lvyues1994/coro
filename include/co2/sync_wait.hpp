@@ -96,35 +96,40 @@ namespace detail {
 template <class T> struct IsTask : std::false_type {};
 template <class T> struct IsTask<Task<T>> : std::true_type {};
 
-// awaitable 的 await_resume() 类型（不经过任何 await_transform）。
-template <class Awaitable>
-using AwaitResultOf = decltype(std::declval<AwaiterOf<Awaitable>&>().await_resume());
+template <class T> struct DecayNonVoid {
+    using type = typename std::decay<T>::type;
+};
+template <> struct DecayNonVoid<void> { using type = void; };
 
-// 把任意 awaitable 包成 Task：syncWait(whenAll(...)) 这类用法多一个帧。
+// awaitable 的 await_resume() 类型（非 void 时做 decay；不经过任何 await_transform）。
+template <class Awaitable>
+using AwaitResultOf = typename DecayNonVoid<
+    decltype(std::declval<AwaiterOf<Awaitable>&>().await_resume())>::type;
+
+// 把任意 awaitable 包成 Task：syncWait(whenAll(...)) 这类用法多一个帧。左值 awaitable
+// 以引用形式捕获，免去对 move-only 对象（如 JoinHandle）的拷贝。
 template <class R, class Awaitable>
 auto awaitableToTask(Awaitable awaitable)
     CO2_BEG((Task<R>), (awaitable), ResultStorage<R> result;) {
-    CO2_AWAIT_SET(result, std::move(awaitable));
+    CO2_AWAIT_SET(result, std::forward<Awaitable>(awaitable));
     CO2_RETURN(result.take());
 }
 CO2_END
 
-template <class R, class Awaitable>
+template <class Awaitable>
 auto awaitableToVoidTask(Awaitable awaitable) CO2_BEG(Task<void>, (awaitable)) {
-    CO2_AWAIT(std::move(awaitable));
+    CO2_AWAIT(std::forward<Awaitable>(awaitable));
 }
 CO2_END
 
 template <class R, class Awaitable>
 Task<R> wrapAwaitable(Awaitable&& awaitable, std::false_type) {
-    return awaitableToTask<R, typename std::decay<Awaitable>::type>(
-        std::forward<Awaitable>(awaitable));
+    return awaitableToTask<R, Awaitable>(std::forward<Awaitable>(awaitable));
 }
 
 template <class R, class Awaitable>
 Task<void> wrapAwaitable(Awaitable&& awaitable, std::true_type) {
-    return awaitableToVoidTask<R, typename std::decay<Awaitable>::type>(
-        std::forward<Awaitable>(awaitable));
+    return awaitableToVoidTask<Awaitable>(std::forward<Awaitable>(awaitable));
 }
 
 } // namespace detail

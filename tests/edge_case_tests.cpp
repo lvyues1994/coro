@@ -517,10 +517,36 @@ void spawnedTasksMaySpawnAndAwaitOnTheSamePool() {
     CHECK(co2::spawn(pool, outer(pool, 1)).join() == 6);
 }
 
+// await_resume() 返回引用的 awaiter：结果按值（decay 之后）交给根。
+struct ReturnsAReference {
+    int value{42};
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int const& await_resume() const noexcept { return value; }
+};
+
+auto returnsSeven() CO2_BEG(co2::Task<int>, ()) { CO2_RETURN(7); }
+CO2_END
+
+void syncWaitAcceptsReferenceResultsAndLvalueMoveOnlyAwaitables() {
+    CHECK(co2::syncWait(ReturnsAReference{}) == 42);
+
+    ReturnsAReference const named{};
+    CHECK(co2::syncWait(named) == 42);
+
+    // 左值的 move-only awaitable：等待的是它本身，不拷贝。
+    co2::ManualExecutor executor;
+    auto handle = co2::spawn(executor, returnsSeven());
+    CHECK(executor.run() == 1U);
+    auto const seven = co2::syncWait(handle);
+    CHECK(seven.has_value() && *seven == 7);
+}
+
 } // namespace
 
 int main() {
     awaitAsAcceptsExpressionsWithLambdas();
+    syncWaitAcceptsReferenceResultsAndLvalueMoveOnlyAwaitables();
     awaitAsChoosesBetweenInPlaceAndACopy();
     macroArgumentsMayContainManyTopLevelCommas();
     largeAwaitersFallBackToTheHeapTransparently();
