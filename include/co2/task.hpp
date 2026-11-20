@@ -154,10 +154,14 @@ template <class T> struct TaskPromise {
         return std::forward<Awaitable>(awaitable);
     }
 
-    // 这个 Task 是怎么结束的。给认识 await_completion() 的等待者用：错误在这里被取走。
-    // 结果已被取走（empty）时报告"有值"，由随后的 result() 诊断为契约违规。
+    // 这个 Task 是怎么结束的。给认识 await_completion() 的等待者用：错误与已停止在这里
+    // 被取走，与值一样只可一次。结果已被取走（empty）时报告"有值"，由随后的 result()
+    // 诊断为"结果已被取走"。
     Completion completion() noexcept {
-        if (state == TaskState::stopped) return Completion::stopped();
+        if (state == TaskState::stopped) {
+            takeStopped();
+            return Completion::stopped();
+        }
         if (state == TaskState::error) return Completion::error(takeError());
         return Completion::value();
     }
@@ -170,12 +174,15 @@ template <class T> struct TaskPromise {
         return taken;
     }
 
+    // 取走"已停止"，只可一次。前置条件：state 是 stopped。
+    void takeStopped() noexcept { state = TaskState::empty; }
+
     // 取走值，只可一次。它同时是不认识 await_completion() 的调用方的兜底（手写的包装
     // awaiter、原生 co_await 都直接调用 await_resume()）：错误在这里变回异常，与从前
     // 一样；已停止没有值可给，是契约违规。
     T result() {
-        if (state == TaskState::error) storage.error.raise();
-        CO2_CONTRACT_CHECK(state == TaskState::value);
+        if (state == TaskState::error) takeError().raise();
+        requireValue();
         return takeValue(std::is_void<T>{});
     }
 
@@ -186,6 +193,17 @@ template <class T> struct TaskPromise {
     bool started{};
 
   private:
+    // result() 的前置条件，两种违规分开报，诊断里看得出是哪一种。Task 已经结束时
+    // state 为 empty 只能是结果被取走过：值、错误、已停止都只可取走一次。
+    void requireValue() const noexcept {
+        if (state == TaskState::value) return;
+        if (state == TaskState::stopped)
+            CO2_CONTRACT_FAIL("co2::Task finished stopped and has no value to give; the "
+                              "caller does not ask await_completion()");
+        CO2_CONTRACT_FAIL("co2::Task result already taken: its value, error or stopped "
+                          "outcome can be taken only once");
+    }
+
     void fail(Error error) noexcept {
         ::new (static_cast<void*>(std::addressof(storage.error))) Error{std::move(error)};
         state = TaskState::error;
@@ -347,10 +365,14 @@ struct TaskAccess {
         return task.handle.promise().result();
     }
 
-    // 根取走结果（只可一次）：已停止是空的 optional，错误在这里变回异常。
+    // 根取走结果（只可一次，已停止也算）：已停止是空的 optional，错误在这里变回异常。
     template <class T> static RootResult<T> takeRootResult(Task<T>& task) {
         CO2_CONTRACT_CHECK(task.handle && task.handle.done());
-        if (task.handle.promise().state == TaskState::stopped) return RootResult<T>{};
+        auto& promise = task.handle.promise();
+        if (promise.state == TaskState::stopped) {
+            promise.takeStopped();
+            return RootResult<T>{};
+        }
         return takeRootResult(task, std::is_void<T>{});
     }
 
@@ -370,7 +392,10 @@ struct TaskAccess {
     template <class T> static Result<T> takeOutcome(Task<T>& task) {
         CO2_CONTRACT_CHECK(task.handle && task.handle.done());
         auto& promise = task.handle.promise();
-        if (promise.state == TaskState::stopped) return Result<T>::stopped();
+        if (promise.state == TaskState::stopped) {
+            promise.takeStopped();
+            return Result<T>::stopped();
+        }
         if (promise.state == TaskState::error) return Result<T>{promise.takeError()};
         return valueAsResult(task, std::is_void<T>{});
     }
@@ -379,9 +404,10 @@ struct TaskAccess {
         return task.handle && task.handle.promise().state == TaskState::error;
     }
 
+    // 错误与值一样只可取走一次：抛出之前先取走。
     template <class T> static void rethrowError(Task<T>& task) {
         CO2_CONTRACT_CHECK(hasError(task));
-        task.handle.promise().storage.error.raise();
+        task.handle.promise().takeError().raise();
     }
 
     // 交出帧的所有权（类型擦除）：调用方负责在完成后 destroy()。

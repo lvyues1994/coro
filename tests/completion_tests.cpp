@@ -755,9 +755,70 @@ void syncWaitOfAsResultHandsTheOutcomeToOrdinaryCode() {
     CHECK(plain.has_value() && plain->value() == 7);
 }
 
+auto endsStopped() CO2_BEG(co2::Task<int>, ()) {
+    CO2_AWAIT(co2::just_stopped());
+    CO2_RETURN(0);
+}
+CO2_END
+
+auto endsWithAnError() CO2_BEG(co2::Task<int>, ()) {
+    CO2_AWAIT(co2::just_error(sample::Errc::gone));
+    CO2_RETURN(0);
+}
+CO2_END
+
+template <class T> bool isTaken(co2::Task<T> const& task) {
+    return co2::detail::TaskAccess::stateOf(task) == co2::detail::TaskState::empty;
+}
+
+// 值、错误、已停止都只可取走一次：每条取结果的路径取走之后，Task 都不再有结果。
+void everyWayOfTakingAnOutcomeTakesItOnce() {
+    using co2::detail::TaskAccess;
+    {
+        auto task = endsStopped();
+        TaskAccess::start(task, co2::noop_coroutine());
+        CHECK(TaskAccess::isDone(task));
+        CHECK(TaskAccess::takeOutcome(task).isStopped());
+        CHECK(isTaken(task));
+    }
+    {
+        auto task = endsStopped();
+        TaskAccess::start(task, co2::noop_coroutine());
+        CHECK(TaskAccess::completionOf(task).isStopped());
+        CHECK(isTaken(task));
+    }
+    {
+        auto task = endsStopped();
+        TaskAccess::start(task, co2::noop_coroutine());
+        CHECK(not TaskAccess::takeRootResult(task).has_value());
+        CHECK(isTaken(task));
+    }
+    {
+        auto task = endsWithAnError();
+        TaskAccess::start(task, co2::noop_coroutine());
+        CHECK(TaskAccess::completionOf(task).hasError());
+        CHECK(isTaken(task));
+    }
+#if CO2_HAS_EXCEPTIONS
+    {
+        auto task = endsWithAnError();
+        TaskAccess::start(task, co2::noop_coroutine());
+        auto thrown = false;
+        try {
+            TaskAccess::rethrowError(task);
+        } catch (std::system_error const& error) {
+            thrown = error.code() == sample::Errc::gone;
+        }
+        CHECK(thrown);
+        CHECK(isTaken(task));
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
+    everyWayOfTakingAnOutcomeTakesItOnce();
     aStoppedAwaitEndsTheCoroutine();
     aFailedAwaitDeliversTheErrorToThePromise();
     aValueCompletionContinuesAsUsual();
