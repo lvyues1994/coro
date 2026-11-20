@@ -44,8 +44,20 @@ template <class T> struct Result {
     }
 
     // 错误码枚举直接构造出"错误"，理由同 Error 的枚举构造函数。
-    template <class Enum, class = typename std::enable_if<
-                              std::is_error_code_enum<Enum>::value>::type>
+    //
+    // 例外：T 是能由这个枚举构造的类类型（典型是 Result<std::error_code>）时不提供
+    // 它。否则 Result<std::error_code>{errc} 静默成了"错误"，而调用方多半想要的是值；
+    // 去掉之后 Result(T) 与 Result(Error) 同为一次用户定义转换，构造是二义的，调用方
+    // 必须写明 T{code} 或 Error{code}。
+    //
+    // 只看类类型：算术类型 T 也"能由"非作用域枚举构造（隐式转成整数），但那是语言的
+    // 整型提升，不是 T 声明了接受错误码。若按 is_constructible / is_convertible 一概
+    // 排除，Result<int> r = my::timed_out; 就会悄悄变成值 110。
+    template <class Enum,
+              class = typename std::enable_if<
+                  std::is_error_code_enum<Enum>::value &&
+                  not(std::is_class<T>::value &&
+                      std::is_constructible<T, Enum const&>::value)>::type>
     Result(Enum const code) noexcept : Result{Error{code}} {}
 
     static Result stopped() noexcept { return Result{Stopped{}}; }
@@ -103,9 +115,14 @@ template <class T> struct Result {
     }
 
     // 前置条件：hasError()。
-    Error const& error() const noexcept {
+    Error const& error() const& noexcept {
         CO2_CONTRACT_CHECK(state == State::error);
         return storage.error;
+    }
+
+    Error&& error() && noexcept {
+        CO2_CONTRACT_CHECK(state == State::error);
+        return std::move(storage.error);
     }
 
   private:
@@ -176,9 +193,14 @@ template <> struct Result<void> {
     void value() const noexcept { CO2_CONTRACT_CHECK(state == State::value); }
 
     // 前置条件：hasError()。
-    Error const& error() const noexcept {
+    Error const& error() const& noexcept {
         CO2_CONTRACT_CHECK(state == State::error);
         return storage.error;
+    }
+
+    Error&& error() && noexcept {
+        CO2_CONTRACT_CHECK(state == State::error);
+        return std::move(storage.error);
     }
 
   private:

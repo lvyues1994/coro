@@ -20,6 +20,18 @@
 #include "co2/result.hpp"
 #include "sample_errc.hpp"
 
+// 非作用域的错误码枚举（asio 的 basic_errors 就是这种写法）：能隐式转成 int、long。
+namespace legacy {
+enum basic_errors { timed_out = 110 };
+inline std::error_code make_error_code(basic_errors const code) noexcept {
+    return std::error_code{static_cast<int>(code), std::generic_category()};
+}
+} // namespace legacy
+
+namespace std {
+template <> struct is_error_code_enum<legacy::basic_errors> : true_type {};
+} // namespace std
+
 namespace {
 
 void fail(char const* expression, int line) {
@@ -423,6 +435,40 @@ void aResultStorageAssignmentHandlesSelfAliasing() {
     CHECK(stored.get() == std::string(64U, 'c'));
 }
 
+void aResultOfErrorCodeRequiresExplicitDisambiguationAndSupportsRvalueError() {
+    // Result<std::error_code> 的值本身就是错误码：枚举不能静默地构造出"错误"。
+    static_assert(
+        not std::is_convertible<sample::Errc, co2::Result<std::error_code>>::value,
+        "an error_code enum must not silently construct an error Result<std::error_code>");
+
+    co2::Result<std::error_code> const asValue{std::error_code{sample::Errc::gone}};
+    CHECK(asValue.hasValue());
+    CHECK(asValue.value() == sample::Errc::gone);
+
+    co2::Result<std::error_code> asError{co2::Error{sample::Errc::retry_later}};
+    CHECK(asError.hasError());
+    co2::Error movedError = std::move(asError).error();
+    CHECK(movedError.code() == sample::Errc::retry_later);
+
+    co2::Result<void> voidFailed = sample::Errc::gone;
+    co2::Error movedVoidError = std::move(voidFailed).error();
+    CHECK(movedVoidError.code() == sample::Errc::gone);
+}
+
+// 算术类型的 T：非作用域错误码枚举照样构造出"错误"，不会经整型转换变成值。
+void anUnscopedErrorEnumStillMakesAnErrorForArithmeticValues() {
+    co2::Result<int> const asInt = legacy::timed_out;
+    CHECK(asInt.hasError());
+    CHECK(asInt.error().code() == legacy::timed_out);
+
+    co2::Result<long> const asLong = legacy::timed_out;
+    CHECK(asLong.hasError());
+
+    co2::Result<int> const explicitValue{static_cast<int>(legacy::timed_out)};
+    CHECK(explicitValue.hasValue());
+    CHECK(explicitValue.value() == 110);
+}
+
 void unitIsAnEmptyValue() {
     CHECK(co2::Unit{} == co2::Unit{});
     CHECK(not(co2::Unit{} != co2::Unit{}));
@@ -454,6 +500,8 @@ int main() {
     aResultIsAValueAnErrorOrStopped();
     aResultOwnsExactlyOneValue();
     aResultHoldsMoveOnlyValuesAndVoid();
+    aResultOfErrorCodeRequiresExplicitDisambiguationAndSupportsRvalueError();
+    anUnscopedErrorEnumStillMakesAnErrorForArithmeticValues();
     unitIsAnEmptyValue();
     return 0;
 }
