@@ -195,7 +195,10 @@ template <class T> struct AsyncGenerator {
         bool await_resume() {
             auto& promise = owner->handle.promise();
             using Ending = typename promise_type::Ending;
-            if (promise.ending == Ending::error) promise.takeEnding().error().raise();
+            if (promise.ending == Ending::error)
+                CO2_DETAIL_RAISE_OR_FAIL(promise.takeEnding().error(),
+                                         "a failed co2::AsyncGenerator's next() was awaited "
+                                         "by a caller that does not ask await_completion()");
             CO2_CONTRACT_CHECK(promise.ending != Ending::stopped);
             return not promise.finished;
         }

@@ -46,7 +46,9 @@ if(CO2_TEST_NO_EXCEPTIONS)
     list(APPEND co2_contract_violation_test_sources
          no_exceptions_error_at_root_contract_violation_test.cpp
          no_exceptions_error_without_entry_contract_violation_test.cpp
-         no_exceptions_error_through_legacy_awaiter_contract_violation_test.cpp)
+         no_exceptions_error_through_legacy_awaiter_contract_violation_test.cpp
+         no_exceptions_error_at_join_contract_violation_test.cpp
+         no_exceptions_error_raise_contract_violation_test.cpp)
 else()
     # 这一个测的是"带着异常的错误被取两次"，没有异常时无从谈起。
     list(APPEND co2_contract_violation_test_sources

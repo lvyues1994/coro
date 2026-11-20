@@ -175,7 +175,11 @@ template <class T> struct CallbackAwaitable {
     // 可给，是契约违规。
     T await_resume() {
         auto const flags = state.load(std::memory_order_relaxed);
-        if ((flags & (HasCode | HasException)) != 0U) takeError(flags).raise();
+        if ((flags & (HasCode | HasException)) != 0U)
+            CO2_DETAIL_RAISE_OR_FAIL(takeError(flags),
+                                     "a failed co2::fromCallback / CallbackAwaitable was "
+                                     "awaited by a caller that does not ask "
+                                     "await_completion()");
         CO2_CONTRACT_CHECK((flags & HasValue) != 0U);
         return take(std::is_void<T>{});
     }

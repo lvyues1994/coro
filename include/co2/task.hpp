@@ -181,7 +181,11 @@ template <class T> struct TaskPromise {
     // awaiter、原生 co_await 都直接调用 await_resume()）：错误在这里变回异常，与从前
     // 一样；已停止没有值可给，是契约违规。
     T result() {
-        if (state == TaskState::error) takeError().raise();
+        if (state == TaskState::error)
+            CO2_DETAIL_RAISE_OR_FAIL(
+                takeError(), "a failed co2::Task was awaited by a caller that does not ask "
+                             "await_completion() (a wrapper awaiter or native co_await); "
+                             "forward await_completion(), or await co2::asResult(task)");
         requireValue();
         return takeValue(std::is_void<T>{});
     }
@@ -373,6 +377,12 @@ struct TaskAccess {
             promise.takeStopped();
             return RootResult<T>{};
         }
+        if (promise.state == TaskState::error)
+            CO2_DETAIL_RAISE_OR_FAIL(
+                promise.takeError(),
+                "a co2::Task error reached a root (syncWait / JoinHandle::join) that can "
+                "only report it by throwing; take it as a value with "
+                "co2::syncWait(co2::asResult(task))");
         return takeRootResult(task, std::is_void<T>{});
     }
 
@@ -407,7 +417,11 @@ struct TaskAccess {
     // 错误与值一样只可取走一次：抛出之前先取走。
     template <class T> static void rethrowError(Task<T>& task) {
         CO2_CONTRACT_CHECK(hasError(task));
-        task.handle.promise().takeError().raise();
+        CO2_DETAIL_RAISE_OR_FAIL(
+            task.handle.promise().takeError(),
+            "a failed whenAll was awaited by a caller that does not ask "
+            "await_completion(); forward await_completion(), or await "
+            "co2::asResult(whenAll(...))");
     }
 
     // 交出帧的所有权（类型擦除）：调用方负责在完成后 destroy()。

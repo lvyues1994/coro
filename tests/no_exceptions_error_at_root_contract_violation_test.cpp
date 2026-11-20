@@ -18,10 +18,11 @@ namespace {
 
 std::atomic<bool> atExpectedFailurePoint{};
 
-// 预期的违规由 Error::raise() 报告（error.hpp）。
+// 预期的违规由根取结果的地方报告（task.hpp 的 takeRootResult），诊断说的是"错误到了根"。
 void contractViolationHandler(co2::ContractViolation const& violation) {
     auto const expected = atExpectedFailurePoint.load(std::memory_order_acquire) &&
-                          std::strstr(violation.file, "error.hpp") != nullptr;
+                          std::strstr(violation.file, "task.hpp") != nullptr &&
+                          std::strstr(violation.condition, "reached a root") != nullptr;
     std::_Exit(expected ? 86 : 87);
 }
 

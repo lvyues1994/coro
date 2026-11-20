@@ -257,10 +257,11 @@ template <class Promise, class Params, class Body> struct FrameCore {
 
     // promise 没有 return_error()：在协程体内重新抛出，和 await_resume() 抛出一样落进
     // step 的 catch——awaiter 与局部由那里销毁，promise 收到 unhandled_exception()。为
-    // 标准写的 promise 因此照常工作。
+    // 标准写的 promise 因此照常工作。禁用异常时没有这条退路，是契约违规。
     template <class Awaiter>
     [[noreturn]] void deliverError(Error&& error, std::false_type) {
-        error.raise();
+        CO2_DETAIL_RAISE_OR_FAIL(error, "an error completion reached a promise that has "
+                                        "no return_error()");
     }
 
     template <class P = Promise>

@@ -38,7 +38,10 @@ struct JustError {
     void await_suspend(coroutine_handle<>) const noexcept {}
 
     // 只有不认识 await_completion() 的调用方才会调到这里：错误以异常的形式出现。
-    [[noreturn]] void await_resume() const { error.raise(); }
+    [[noreturn]] void await_resume() const {
+        CO2_DETAIL_RAISE_OR_FAIL(error, "just_error() awaited by a caller that does not "
+                                        "ask await_completion()");
+    }
 
     Completion await_completion() noexcept { return Completion::error(std::move(error)); }
 };

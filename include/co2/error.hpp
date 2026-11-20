@@ -134,8 +134,8 @@ struct Error {
         if (kind == Kind::exception) std::rethrow_exception(captured);
         throw std::system_error{code()};
 #else
-        CO2_CONTRACT_FAIL("an error had to be raised in a build without exceptions; "
-                          "take it as a value with co2::asResult instead");
+        CO2_CONTRACT_FAIL("co2::Error::raise() called in a build without exceptions; "
+                          "take the error as a value with co2::asResult instead");
 #endif
     }
 
@@ -156,6 +156,18 @@ struct Error {
     int number;
     Kind kind;
 };
+
+// 一个错误到了只能靠抛出来交出去的地方：根（syncWait / join）、没有 return_error() 的
+// promise、不认识 await_completion() 的调用方调用了 await_resume()。开着异常时就是
+// error.raise()。禁用异常时报告契约违规，诊断文字与位置都是调用处的，看得出是哪一处、
+// 该怎么改；直接调用 Error::raise() 的则是 raise() 自己那条通用的诊断。message 必须是
+// 字符串字面量。
+#if CO2_HAS_EXCEPTIONS
+#define CO2_DETAIL_RAISE_OR_FAIL(error, message) (error).raise()
+#else
+#define CO2_DETAIL_RAISE_OR_FAIL(error, message)                                       \
+    (static_cast<void>(error), CO2_CONTRACT_FAIL(message " [exceptions are disabled]"))
+#endif
 
 // 布局钉死：两种构建下大小、对齐相同，且与平台上 exception_ptr 的实际大小一致。
 // Error 嵌在 Completion、Result、Task 的 promise 与帧里，它一变，这些都跟着变。
