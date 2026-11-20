@@ -46,7 +46,14 @@ struct WhenAllState {
 
     // 只允许在启动前移动（awaiter 被移进等待者的帧）。
     WhenAllState(WhenAllState&& other) noexcept : source{std::move(other.source)} {
-        CO2_CONTRACT_CHECK(not other.awaiting);
+        if (other.awaiting) movedAfterStart();
+    }
+
+    // 违规的报告放在单独的函数里，而不是就地 CO2_CONTRACT_CHECK：GCC 14 -O2 在禁用
+    // 异常、C++14 下把就地展开的检查分支与析构里的 forwarding.reset() 关联起来，对
+    // 被移走的临时对象（syncWait(whenAll(...)) 的实参）误报 -Wmaybe-uninitialized。
+    [[noreturn]] static void movedAfterStart() noexcept {
+        CO2_CONTRACT_FAIL("co2::whenAll awaiter moved after it started awaiting");
     }
 
     WhenAllState(WhenAllState const&) = delete;
