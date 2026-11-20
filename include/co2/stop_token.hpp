@@ -27,6 +27,13 @@
 // 与标准的差别：stop_callback 的 Callback 默认为 std::function<void()>——C++14 没有
 // CTAD，lambda 的类型无法拼写。
 
+// 测试钩子：stopPossible() 两次原子读之间的注入点。只有 tests/stop_token_race_tests.cpp
+// 在包含本文件之前定义它，用来确定性地复现"两次读之间最后一个 stop_source 请求停止并
+// 析构"的交错；其余情况下它是空语句。
+#ifndef CO2_DETAIL_STOP_POSSIBLE_TEST_HOOK
+#define CO2_DETAIL_STOP_POSSIBLE_TEST_HOOK() static_cast<void>(0)
+#endif
+
 namespace co2 {
 
 struct nostopstate_t {
@@ -77,8 +84,15 @@ struct StopState {
         return requested.load(std::memory_order_acquire);
     }
 
+    // 先读 sources 再读 requested。反过来读时，最后一个 stop_source 可能恰好在两次读之间
+    // request_stop() 并析构：读到 requested == false、随后 sources == 0，stop_possible()
+    // 误报为假，正在构造的 stop_callback 就此不注册，已经请求的停止永远不会调用它。
+    // 按现在的顺序：读到 sources == 0 时，这次 acquire 读与最后一次 acq_rel 递减同步，
+    // 而 request_stop() 先于那次递减，所以随后读 requested 一定看得到它。
     bool stopPossible() const noexcept {
-        return stopRequested() || sources.load(std::memory_order_acquire) != 0U;
+        auto const hasSource = sources.load(std::memory_order_acquire) != 0U;
+        CO2_DETAIL_STOP_POSSIBLE_TEST_HOOK();
+        return hasSource || stopRequested();
     }
 
     bool requestStop() noexcept {

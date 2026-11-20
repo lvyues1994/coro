@@ -6,6 +6,7 @@ set(co2_test_sources
     scheduler_tests.cpp
     thread_pool_tests.cpp
     stop_token_tests.cpp
+    stop_token_race_tests.cpp
     spawn_tests.cpp
     when_all_tests.cpp
     callback_tests.cpp
