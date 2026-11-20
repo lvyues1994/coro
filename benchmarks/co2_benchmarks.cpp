@@ -14,6 +14,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -146,6 +147,7 @@ double syncWaitReadyTask() {
     });
 }
 
+#if CO2_HAS_EXCEPTIONS
 // 失败沿等待链向上传：叶子失败，根上接住。报告的是每经过一层的成本。
 auto failsAtDepth(int depth) CO2_BEG(co2::Task<int>, (depth), int v{};) {
     if (depth == 0) throw std::runtime_error{"leaf"};
@@ -167,6 +169,27 @@ double taskFailureThroughChain() {
             }
         }
         sink = caught;
+    });
+}
+#endif
+
+// 错误码沿等待链向上传：叶子以错误码结束，根上用 asResult 按值接住。两种构建都能跑，
+// 与上一行对照的是"异常只在叶子上抛一次"与"根本没有异常"。
+auto errorAtDepth(int depth) CO2_BEG(co2::Task<int>, (depth), int v{};) {
+    if (depth == 0) CO2_AWAIT(co2::just_error(std::make_error_code(std::errc::io_error)));
+    CO2_AWAIT_SET(v, errorAtDepth(depth - 1));
+    CO2_RETURN(v + 1);
+}
+CO2_END
+
+double taskErrorCodeThroughChain() {
+    constexpr int depth = 100;
+    constexpr int rounds = 50000;
+    return nanosecondsPerOp(static_cast<std::size_t>(depth) * rounds, [&] {
+        long failed = 0;
+        for (auto round = 0; round != rounds; ++round)
+            if (co2::syncWait(co2::asResult(errorAtDepth(depth)))->hasError()) ++failed;
+        sink = failed;
     });
 }
 
@@ -274,7 +297,10 @@ Benchmark const benchmarks[] = {
     {"elements_of depth 8 yield/next", &elementsOfDepth8},
     {"symmetric Task transfer (with frame allocation)", &symmetricTaskTransfer},
     {"syncWait ready Task", &syncWaitReadyTask},
+#if CO2_HAS_EXCEPTIONS
     {"Task failure through a 100-deep chain, per layer", &taskFailureThroughChain},
+#endif
+    {"Task error code through a 100-deep chain, per layer", &taskErrorCodeThroughChain},
     {"Task stopped through a 100-deep chain, per layer", &taskStoppedThroughChain},
     {"Task await child, 8 threads, own stop_token", &awaitChildOwnToken},
     {"Task await child, 8 threads, shared stop_token", &awaitChildSharedToken},
