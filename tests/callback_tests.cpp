@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -627,10 +628,42 @@ void continuationCanBeStoredAndInvokedLater() {
     CHECK(co2::detail::TaskAccess::takeResult(task) == 42);
 }
 
+// 接收 stop_token 的 initiate 返回非 void 值时照常忽略返回值；超对齐的闭包落到堆上时
+// 必须保持其对齐要求。
+struct alignas(64) OverAlignedInitiate {
+    int value;
+    int operator()(co2::Continuation<int> done, co2::stop_token) const {
+        auto const address = reinterpret_cast<std::uintptr_t>(this);
+        CHECK(address % 64U == 0U);
+        done(value);
+        return value;
+    }
+};
+
+auto viaNonVoidAndOverAlignedInitiate()
+    CO2_BEG(co2::Task<int>, (), int first{}; int second{};) {
+    CO2_AWAIT_AS_SET(
+        first, co2::CallbackAwaitable<int>,
+        co2::fromCallback<int>([](co2::Continuation<int> done, co2::stop_token) {
+            done(20);
+            return 999;
+        }));
+    CO2_AWAIT_AS_SET(second, co2::CallbackAwaitable<int>,
+                     co2::fromCallback<int>(OverAlignedInitiate{22}));
+    CO2_RETURN(first + second);
+}
+CO2_END
+
+void initiateMayReturnNonVoidAndBeOverAligned() {
+    for (int round = 0; round < 16; ++round)
+        CHECK(co2::syncWait(viaNonVoidAndOverAlignedInitiate()) == 42);
+}
+
 } // namespace
 
 int main() {
     synchronousCompletionDoesNotSuspend();
+    initiateMayReturnNonVoidAndBeOverAligned();
     voidContinuationTakesNoArguments();
     resultsAreConstructedInPlaceAndMovedOut();
     asynchronousCompletionResumesOnTheCallbackThread();

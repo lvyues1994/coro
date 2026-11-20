@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "co2/contract.hpp"
+#include "co2/detail/over_aligned.hpp"
 
 namespace co2 {
 namespace detail {
@@ -90,6 +91,18 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
         void (*destroy)(void*) noexcept;
     };
 
+    // R 为 void 时丢弃可调用对象的返回值（与 IsCallableAs 的约定一致）。直接写
+    // `return callable(...)` 在 R 为 void、callable 返回 int 时编不过。
+    template <class F>
+    static R invokeCallable(F& callable, Args&&... args, std::false_type) {
+        return callable(std::forward<Args>(args)...);
+    }
+
+    template <class F>
+    static void invokeCallable(F& callable, Args&&... args, std::true_type) {
+        static_cast<void>(callable(std::forward<Args>(args)...));
+    }
+
     template <class F> struct InlineStorage {
         static F& at(void* const slot) noexcept { return *static_cast<F*>(slot); }
 
@@ -98,7 +111,8 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
         }
 
         static R invoke(void* const slot, Args&&... args) {
-            return at(slot)(std::forward<Args>(args)...);
+            return invokeCallable(at(slot), std::forward<Args>(args)...,
+                                  std::is_void<R>{});
         }
 
         static void relocate(void* const to, void* const from) noexcept {
@@ -117,12 +131,15 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
     template <class F> struct HeapStorage {
         static F*& at(void* const slot) noexcept { return *static_cast<F**>(slot); }
 
+        // 经 HeapObject 分配：超对齐的 F（alignof > max_align_t）在 C++14 下 new F 拿不到
+        // 足够的对齐，HeapObject 在块内手工对齐。
         template <class G> static void construct(void* const slot, G&& callable) {
-            ::new (slot) F* {new F(std::forward<G>(callable))};
+            ::new (slot) F* {HeapObject<F>::create(std::forward<G>(callable))};
         }
 
         static R invoke(void* const slot, Args&&... args) {
-            return (*at(slot))(std::forward<Args>(args)...);
+            return invokeCallable(*at(slot), std::forward<Args>(args)...,
+                                  std::is_void<R>{});
         }
 
         static void relocate(void* const to, void* const from) noexcept {
@@ -130,7 +147,9 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
             at(from) = nullptr;
         }
 
-        static void destroy(void* const slot) noexcept { delete at(slot); }
+        static void destroy(void* const slot) noexcept {
+            HeapObject<F>::destroy(at(slot));
+        }
 
         static Ops const* table() noexcept {
             static Ops const ops{&invoke, &relocate, &destroy};
