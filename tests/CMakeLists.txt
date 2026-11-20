@@ -29,7 +29,8 @@ set(co2_contract_violation_test_sources
     optional_empty_value_contract_violation_test.cpp
     error_from_success_code_contract_violation_test.cpp
     stopped_without_entry_contract_violation_test.cpp
-    stopped_through_legacy_awaiter_contract_violation_test.cpp)
+    stopped_through_legacy_awaiter_contract_violation_test.cpp
+    transfer_to_finished_coroutine_contract_violation_test.cpp)
 
 # 禁用异常的构建。打开之后，全部测试以 -fno-exceptions -fno-rtti 编译。库自己从编译器的
 # 开关判断有没有异常（CO2_HAS_EXCEPTIONS，见 config.hpp），这里不传任何宏给它。

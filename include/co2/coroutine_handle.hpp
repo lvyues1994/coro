@@ -61,11 +61,17 @@ template <> struct coroutine_handle<void> {
 
     // 前置条件：协程挂起且未 done。对称转移在这里以迭代实现：await_suspend 返回的
     // 目标由同一个循环继续驱动，栈深不随转移链增长（标准靠尾调用达到同样效果）。
+    // 转移目标与入口句柄适用同一条前置条件，所以在循环里逐跳检查：await_suspend 返回
+    // 已经 done 或正在运行的协程是用户代码的未定义行为，这里把它报成契约违规，而不是
+    // 在已经销毁局部的帧上重入状态机。noop_coroutine() 与手写的帧（syncWait、join、
+    // whenAll 的 child）done / running 恒为假，不会误报。
     void resume() const {
-        CO2_CONTRACT_CHECK(frame != nullptr && not frame->done && not frame->running);
+        CO2_CONTRACT_CHECK(frame != nullptr);
         auto* current = frame;
-        while (current != nullptr)
+        while (current != nullptr) {
+            CO2_CONTRACT_CHECK(not current->done && not current->running);
             current = current->step(current);
+        }
     }
 
     // 前置条件：协程挂起（含停在 final suspend point）。
