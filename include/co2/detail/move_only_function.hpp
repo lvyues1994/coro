@@ -104,7 +104,7 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
     }
 
     template <class F> struct InlineStorage {
-        static F& at(void* const slot) noexcept { return *static_cast<F*>(slot); }
+        static F& at(void* const slot) noexcept { return *launderPointer(static_cast<F*>(slot)); }
 
         template <class G> static void construct(void* const slot, G&& callable) {
             ::new (slot) F(std::forward<G>(callable));
@@ -129,7 +129,9 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
     };
 
     template <class F> struct HeapStorage {
-        static F*& at(void* const slot) noexcept { return *static_cast<F**>(slot); }
+        static F*& at(void* const slot) noexcept {
+            return *launderPointer(static_cast<F**>(slot));
+        }
 
         // 经 HeapObject 分配：超对齐的 F（alignof > max_align_t）在 C++14 下 new F 拿不到
         // 足够的对齐，HeapObject 在块内手工对齐。

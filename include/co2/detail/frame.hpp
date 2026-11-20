@@ -100,9 +100,13 @@ template <class Promise, class Params, class Body> struct FrameCore {
 
     // ---- Body 侧的访问 ----
 
-    Promise& promise() noexcept { return *reinterpret_cast<Promise*>(prefix.promise); }
-    Params& params() noexcept { return *reinterpret_cast<Params*>(paramsStorage); }
-    Body& body() noexcept { return *reinterpret_cast<Body*>(bodyStorage); }
+    Promise& promise() noexcept {
+        return *launderPointer(reinterpret_cast<Promise*>(prefix.promise));
+    }
+    Params& params() noexcept {
+        return *launderPointer(reinterpret_cast<Params*>(paramsStorage));
+    }
+    Body& body() noexcept { return *launderPointer(reinterpret_cast<Body*>(bodyStorage)); }
 
     coroutine_handle<Promise> handle() noexcept {
         return coroutine_handle<Promise>::from_address(&prefix.header);
@@ -461,7 +465,7 @@ struct FrameLayout {
 
     // 取走副本并结束它在帧里的生命周期。
     FrameAllocator takeAllocator() noexcept {
-        auto& stored = *reinterpret_cast<FrameAllocator*>(allocatorStorage);
+        auto& stored = *launderPointer(reinterpret_cast<FrameAllocator*>(allocatorStorage));
         auto taken = FrameAllocator{std::move(stored)};
         stored.~FrameAllocator();
         return taken;

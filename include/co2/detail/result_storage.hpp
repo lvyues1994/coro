@@ -87,12 +87,12 @@ template <class T> struct ResultStorage {
 
     T& get() noexcept {
         assert(engaged);
-        return *reinterpret_cast<T*>(bytes);
+        return *launderPointer(reinterpret_cast<T*>(bytes));
     }
 
     T const& get() const noexcept {
         assert(engaged);
-        return *reinterpret_cast<T const*>(bytes);
+        return *launderPointer(reinterpret_cast<T const*>(bytes));
     }
 
     // 移动构造抛出时对象保持 engaged，析构仍会清理。圆括号是有意的：泛型 T 上花括号
@@ -107,7 +107,7 @@ template <class T> struct ResultStorage {
     void reset() noexcept {
         if (not engaged) return;
         engaged = false;
-        reinterpret_cast<T*>(bytes)->~T();
+        launderPointer(reinterpret_cast<T*>(bytes))->~T();
     }
 
   private:

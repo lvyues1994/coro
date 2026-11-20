@@ -168,8 +168,10 @@ template <class T> struct optional {
         return *object;
     }
 
-    T& get() noexcept { return *reinterpret_cast<T*>(bytes); }
-    T const& get() const noexcept { return *reinterpret_cast<T const*>(bytes); }
+    T& get() noexcept { return *detail::launderPointer(reinterpret_cast<T*>(bytes)); }
+    T const& get() const noexcept {
+        return *detail::launderPointer(reinterpret_cast<T const*>(bytes));
+    }
 
     T& checked() noexcept {
         CO2_CONTRACT_CHECK(engaged);

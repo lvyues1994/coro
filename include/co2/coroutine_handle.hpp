@@ -109,7 +109,7 @@ template <class Promise> Promise& promiseOf(FrameHeader* const header) noexcept 
     static_assert(std::is_standard_layout<FramePrefix<Promise>>::value,
                   "FramePrefix must stay standard-layout");
     auto* const prefix = reinterpret_cast<FramePrefix<Promise>*>(header);
-    return *reinterpret_cast<Promise*>(prefix->promise);
+    return *launderPointer(reinterpret_cast<Promise*>(prefix->promise));
 }
 
 template <class Promise> FrameHeader* headerOfPromise(Promise& promise) noexcept {

@@ -85,3 +85,26 @@
 #else
 #define CO2_DETAIL_FALLTHROUGH static_cast<void>(0)
 #endif
+
+// std::launder 与 __cpp_lib_launder 都在 <new> 里。放在这里、无条件包含，而不是夹在上面
+// 某个 #if 分支里：C++14 下 launderPointer 也要编译，只是不用 launder。
+#include <new>
+
+namespace co2 {
+namespace detail {
+
+// 从字节缓冲（unsigned char[]、帧里的存储）取回其中用 placement new 构造的对象。
+// C++17 起 reinterpret_cast<T*>(bytes) 得到的指针并不指向那个对象（两者不可指针互转），
+// 按标准要经 std::launder 才能访问——对任何 T 都是如此，不只是含 const 或引用成员的
+// 类型。主流编译器目前不会因为缺少它误编译，这是规范层面的加固。C++14 没有 launder，
+// 也没有这条规则，退化为恒等函数。
+template <class T> inline T* launderPointer(T* const pointer) noexcept {
+#if defined(__cpp_lib_launder) && __cpp_lib_launder >= 201606L
+    return std::launder(pointer);
+#else
+    return pointer;
+#endif
+}
+
+} // namespace detail
+} // namespace co2
