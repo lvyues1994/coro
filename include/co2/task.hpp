@@ -181,12 +181,7 @@ template <class T> struct TaskPromise {
     // awaiter、原生 co_await 都直接调用 await_resume()）：错误在这里变回异常，与从前
     // 一样；已停止没有值可给，是契约违规。
     T result() {
-        if (state == TaskState::error)
-            CO2_DETAIL_RAISE_OR_FAIL(
-                takeError(), "a failed co2::Task was awaited by a caller that does not ask "
-                             "await_completion() (a wrapper awaiter or native co_await); "
-                             "forward await_completion(), or await co2::asResult(task)");
-        requireValue();
+        if (state != TaskState::value) failToGiveValue();
         return takeValue(std::is_void<T>{});
     }
 
@@ -197,10 +192,17 @@ template <class T> struct TaskPromise {
     bool started{};
 
   private:
-    // result() 的前置条件，两种违规分开报，诊断里看得出是哪一种。Task 已经结束时
-    // state 为 empty 只能是结果被取走过：值、错误、已停止都只可取走一次。
-    void requireValue() const noexcept {
-        if (state == TaskState::value) return;
+    // result() 没有值可给的三种情况，单独放在一个函数里：每次 await 都经过 result()，
+    // 热路径只剩一次比较（Clang 把整个 result() 写在一处时不再内联 await_resume，每次
+    // await 多 13 条指令）。错误照旧在这里抛出（禁用异常时是契约违规）；另两种是契约
+    // 违规，分开报：Task 已经结束而 state 为 empty 只能是结果被取走过——值、错误、
+    // 已停止都只可取走一次。
+    [[noreturn]] void failToGiveValue() {
+        if (state == TaskState::error)
+            CO2_DETAIL_RAISE_OR_FAIL(
+                takeError(), "a failed co2::Task was awaited by a caller that does not ask "
+                             "await_completion() (a wrapper awaiter or native co_await); "
+                             "forward await_completion(), or await co2::asResult(task)");
         if (state == TaskState::stopped)
             CO2_CONTRACT_FAIL("co2::Task finished stopped and has no value to give; the "
                               "caller does not ask await_completion()");
