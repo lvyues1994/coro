@@ -35,7 +35,11 @@
 #if defined(CO2_HAS_EXCEPTIONS)
 #error "CO2_HAS_EXCEPTIONS follows the compiler's exception switch; do not define it"
 #endif
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+// __EXCEPTIONS 只给老 GCC（5 以前没有 __cpp_exceptions）用。Clang 也定义它，但含义是
+// "某种异常开着"：Objective-C++ 下 -fexceptions -fno-cxx-exceptions 时它有定义、
+// __cpp_exceptions 没有，C++ 的 try / throw 用不了。
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) ||                                \
+    (defined(__GNUC__) && !defined(__clang__) && defined(__EXCEPTIONS))
 #define CO2_HAS_EXCEPTIONS 1
 #else
 #define CO2_HAS_EXCEPTIONS 0
