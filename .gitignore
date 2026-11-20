@@ -1,0 +1,3 @@
+# 构建目录（CMakePresets 的 binaryDir、README 里的 cmake -B build）
+/build/
+/build-*/
