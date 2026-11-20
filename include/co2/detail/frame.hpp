@@ -162,6 +162,14 @@ template <class Promise, class Params, class Body> struct FrameCore {
     // 先求值 await_resume()，然后控制流掉出协程末尾，协程状态被销毁，返回后不得再访问帧。
     FrameHeader* enterFinalSuspend() noexcept {
         destroyBody();
+        return awaitFinalSuspend();
+    }
+
+    // 同上，用在局部已经销毁的路径上（恢复点收尾、step 的 catch）。这两处不能再调用
+    // enterFinalSuspend：第二次 destroyBody() 在运行时是空操作，但 GCC 14 -O2/-O3 证明
+    // 不了 bodyAlive 已经是 false（中间夹着 promise 的入口调用），于是把"对已结束生命
+    // 期的局部再跑一遍析构"当成可能路径，报 -Wmaybe-uninitialized，-Werror 下构建失败。
+    FrameHeader* awaitFinalSuspend() noexcept {
         auto& awaiter =
             slot.template emplace<FinalAwaiter>(getAwaiter(promise().final_suspend()));
         if (awaiter.await_ready()) {
@@ -214,11 +222,11 @@ template <class Promise, class Params, class Body> struct FrameCore {
         if (completion.isValue()) return false;
         if (completion.isStopped()) {
             deliverStopped<Awaiter>(typename HasReturnStopped<Promise>::type{});
-            next = enterFinalSuspend();
+            next = awaitFinalSuspend();
         } else {
             deliverError<Awaiter>(std::move(completion).error(),
                                   typename HasReturnError<Promise>::type{});
-            next = enterFinalSuspend();
+            next = awaitFinalSuspend();
         }
         return true;
     }
@@ -558,7 +566,7 @@ struct CoroutineFrame
             core.promise().unhandled_exception();
             core.prefix.header.done = false;
             core.markRunning();
-            return core.enterFinalSuspend();
+            return core.awaitFinalSuspend();
         }
 #else
         return core.body()(core);
