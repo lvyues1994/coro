@@ -42,9 +42,16 @@ template <class T> struct ResultStorage {
     }
 
     // 让 `CO2_AWAIT_SET(storage, awaiter)` 能把 await_resume() 的返回值直接构造进来。
+    // 已有值时先构造替换对象再销毁旧值：value 可能引用本存储里的值（自别名）。T 在这里
+    // 必然能移动构造，emplace(std::move(value)) 本来就要求它。
     ResultStorage& operator=(T&& value) {
+        if (not engaged) {
+            emplace(std::move(value));
+            return *this;
+        }
+        T replacement(std::move(value));
         reset();
-        emplace(std::move(value));
+        emplace(std::move(replacement));
         return *this;
     }
 

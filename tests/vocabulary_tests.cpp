@@ -1,6 +1,7 @@
 // 三种完成方式用到的词汇类型：co2::optional<T>、co2::Error、co2::Completion、
 // co2::Result<T> 与 co2::Unit。这里只测类型本身，不涉及协程。
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -13,6 +14,7 @@
 #include <utility>
 
 #include "co2/completion.hpp"
+#include "co2/detail/result_storage.hpp"
 #include "co2/error.hpp"
 #include "co2/optional.hpp"
 #include "co2/result.hpp"
@@ -376,6 +378,51 @@ void aResultHoldsMoveOnlyValuesAndVoid() {
     CHECK(failed.hasValue());
 }
 
+void anOptionalValueAssignmentHandlesSelfAliasing() {
+    // 64 个字符：超出短字符串优化，旧值销毁后读它会读到已释放的堆内存（ASan 可见）。
+    co2::optional<std::string> text = std::string(64U, 'a');
+    text = *text;
+    CHECK(text.has_value());
+    CHECK(*text == std::string(64U, 'a'));
+
+    text = std::move(*text);
+    CHECK(text.has_value());
+    CHECK(*text == std::string(64U, 'a'));
+
+    co2::optional<std::string> sub = std::string(64U, 'b');
+    sub = sub->substr(0U, 32U);
+    CHECK(*sub == std::string(32U, 'b'));
+
+    struct Pair {
+        std::string first;
+        std::string second;
+    };
+    co2::optional<Pair> pair = Pair{std::string(32U, 'x'), std::string(32U, 'y')};
+    pair = Pair{pair->second, pair->first};
+    CHECK(pair->first == std::string(32U, 'y'));
+    CHECK(pair->second == std::string(32U, 'x'));
+}
+
+// 不能移动的 T 仍然能从 U 赋值（退回"先销毁再构造"）。
+void anOptionalOfANonMovableTypeAcceptsValueAssignment() {
+    static_assert(not std::is_move_constructible<std::atomic<int>>::value,
+                  "the test needs a type that cannot be moved");
+    co2::optional<std::atomic<int>> counter;
+    counter = 5;
+    CHECK(counter.has_value());
+    CHECK(counter->load() == 5);
+    counter = 7;
+    CHECK(counter->load() == 7);
+}
+
+void aResultStorageAssignmentHandlesSelfAliasing() {
+    co2::detail::ResultStorage<std::string> stored;
+    stored = std::string(64U, 'c');
+    stored = std::move(stored.get());
+    CHECK(stored.hasValue());
+    CHECK(stored.get() == std::string(64U, 'c'));
+}
+
 void unitIsAnEmptyValue() {
     CHECK(co2::Unit{} == co2::Unit{});
     CHECK(not(co2::Unit{} != co2::Unit{}));
@@ -388,6 +435,9 @@ void unitIsAnEmptyValue() {
 
 int main() {
     anEmptyOptionalHasNoValue();
+    anOptionalValueAssignmentHandlesSelfAliasing();
+    anOptionalOfANonMovableTypeAcceptsValueAssignment();
+    aResultStorageAssignmentHandlesSelfAliasing();
     anOptionalConvertsFromAndComparesWithItsValue();
     anOptionalOwnsExactlyOneValue();
     anOptionalHoldsMoveOnlyValues();

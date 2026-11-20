@@ -14,7 +14,9 @@
 // 与 std::optional 的差别：
 //   - 空的时候 value()、operator* 与 operator-> 是契约违规。std 里 value() 抛
 //     bad_optional_access、后两者是未定义行为；这里统一，开不开异常行为相同。
-//   - 赋值是"先销毁再构造"，不走 T 的赋值运算符；构造抛出时留下空的 optional。
+//   - 赋值不走 T 的赋值运算符：已有值时先构造新值、再销毁旧值并把新值移进来，因此
+//     opt = *opt 这类自别名赋值是安全的；T 不能移动构造时退回"先销毁再构造"，这时不
+//     支持自别名。构造抛出时 optional 可能变空。
 //   - 不是 constexpr，不保留 T 的平凡性；没有 in_place 构造、optional<U> 的转换构造、
 //     make_optional、hash 与 swap。
 
@@ -98,8 +100,11 @@ template <class T> struct optional {
                   not std::is_same<typename std::decay<U>::type, optional>::value &&
                   not std::is_same<typename std::decay<U>::type, nullopt_t>::value>::type>
     optional& operator=(U&& value) {
-        reset();
-        construct(std::forward<U>(value));
+        if (not engaged) {
+            construct(std::forward<U>(value));
+            return *this;
+        }
+        assignOver(std::forward<U>(value), std::is_move_constructible<T>{});
         return *this;
     }
 
@@ -139,6 +144,22 @@ template <class T> struct optional {
     }
 
   private:
+    // 已有值时的赋值。value 可能就是 *this 里的值或它的一部分（opt = *opt、
+    // opt = opt->member），先销毁再构造会读到已经销毁的对象：T 能移动构造时先在栈上
+    // 构造替换对象，再销毁旧值、把它移进来。构造替换对象抛出时旧值原样保留。
+    template <class U> void assignOver(U&& value, std::true_type) {
+        T replacement(std::forward<U>(value));
+        reset();
+        construct(std::move(replacement));
+    }
+
+    // T 不能移动（std::atomic、带互斥量的类型）：只能先销毁再构造，不支持 value 引用
+    // *this 内部。这类类型本来也拿不出"自身的一部分"去构造另一个自己。
+    template <class U> void assignOver(U&& value, std::false_type) {
+        reset();
+        construct(std::forward<U>(value));
+    }
+
     // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。
     template <class... Args> T& construct(Args&&... args) {
         auto* const object =
