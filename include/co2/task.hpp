@@ -67,6 +67,11 @@ template <> union TaskStorage<void> {
 };
 
 template <class T> struct TaskPromise {
+    static_assert(std::is_void<T>::value ||
+                      (std::is_object<T>::value && not std::is_array<T>::value &&
+                       not std::is_const<T>::value && not std::is_volatile<T>::value),
+                  "co2::Task<T> requires void or a cv-unqualified non-array object type");
+
     // 声明构造函数是为了让它不是聚合类型。聚合在 C++20 起可以用圆括号初始化，"能用参数
     // 副本构造 promise 就传入"的规则会因此拿协程的第一个参数去初始化 continuation。
     TaskPromise() = default;
@@ -99,7 +104,9 @@ template <class T> struct TaskPromise {
     FinalAwaiter final_suspend() noexcept { return {}; }
 
     // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。
-    template <class Value, class U = T,
+    // Value 默认为 T：CO2_RETURN({a, b}) 的花括号初始化列表推导不出 Value，有了默认值
+    // 才能匹配（std 的 return_value 是非模板的 T&& / T const&，同样接受它）。
+    template <class Value = T, class U = T,
               class = typename std::enable_if<not std::is_void<U>::value>::type>
     void return_value(Value&& value) {
         ::new (static_cast<void*>(std::addressof(storage.value)))

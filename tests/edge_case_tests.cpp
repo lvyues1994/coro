@@ -542,9 +542,21 @@ void syncWaitAcceptsReferenceResultsAndLvalueMoveOnlyAwaitables() {
     CHECK(seven.has_value() && *seven == 7);
 }
 
+auto returnsABracedPair() CO2_BEG((co2::Task<std::pair<int, int>>), ()) {
+    CO2_RETURN({1, 2});
+}
+CO2_END
+
+void aTaskMayReturnABracedInitializerList() {
+    auto const pair = co2::syncWait(returnsABracedPair());
+    CHECK(pair.has_value());
+    CHECK(pair->first == 1 && pair->second == 2);
+}
+
 } // namespace
 
 int main() {
+    aTaskMayReturnABracedInitializerList();
     awaitAsAcceptsExpressionsWithLambdas();
     syncWaitAcceptsReferenceResultsAndLvalueMoveOnlyAwaitables();
     awaitAsChoosesBetweenInPlaceAndACopy();
