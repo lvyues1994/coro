@@ -138,6 +138,61 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure --timeout 120
 
+      # 编得过不等于真的没有异常：测试程序若仍引用异常运行时入口（某处漏了
+      # CO2_HAS_EXCEPTIONS 的条件、某个头文件无条件地 throw），这里会失败。
+      - name: No exception runtime in the test executables
+        run: |
+          status=0
+          for exe in build/tests/co2-*; do
+            [ -f "$exe" ] && [ -x "$exe" ] || continue
+            if nm -u "$exe" | grep -E '__cxa_throw|__cxa_rethrow|__cxa_begin_catch|__cxa_end_catch|__cxa_allocate_exception|__gxx_personality_v0|_Unwind_Resume'; then
+              echo "::error::$exe references the exception runtime"
+              status=1
+            fi
+          done
+          exit $status
+
+  # 禁用异常的构建换了一套控制流（没有 catch 兜底、错误一路按值传），在 sanitizer 下也
+  # 跑一遍。
+  no-exceptions-sanitizers:
+    name: ${{ matrix.compiler }} ${{ matrix.sanitizer }} -fno-exceptions
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+        sanitizer: [ASan + UBSan, TSan]
+        include:
+          - sanitizer: ASan + UBSan
+            flags: -fsanitize=address,undefined -fno-omit-frame-pointer -g
+          - sanitizer: TSan
+            flags: -fsanitize=thread -fno-omit-frame-pointer -g
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} \
+            -DCO2_TEST_NO_EXCEPTIONS=ON \
+            -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 300
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: second_deadlock_stack=1
+
   msvc:
     name: MSVC ${{ matrix.toolset }} ${{ matrix.build_type }}
     runs-on: ${{ matrix.os }}
