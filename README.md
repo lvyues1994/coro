@@ -262,9 +262,12 @@ if (outcome->isStopped()) log("cancelled");
   不存在，续体剩下值、错误码、已停止三个出口。
 - **promise 不需要 `unhandled_exception()`**，与原生编译器在 `-fno-exceptions` 下的
   要求一致。`Generator` 体内不能等待，这种构建里它不会失败。
-- **`get_return_object_on_allocation_failure` 只在 promise 自己的 `operator new` 返回空
-  时生效。** allocator 与全局 `operator new` 以 `bad_alloc` 报告失败，没有异常时接不住，
-  后果由运行时决定（通常是终止）。
+- **分配失败只能以"返回空"报告。** 帧的分配来源——promise 自己的 `operator new`，或者
+  `CO2_BEG_WITH_ALLOCATOR` 传入的 allocator——返回空时，promise 有
+  `get_return_object_on_allocation_failure` 就得到失败对象，没有就是契约违规（不会在
+  空指针上构造帧）。这两条在开着异常时同样成立。以 `bad_alloc` 报告失败的 allocator
+  与全局 `operator new` 在这种构建里接不住，后果由运行时决定（通常是终止）；替换全局
+  `operator new` 让它返回空本身不符合标准。
 
 **同一个程序的所有翻译单元必须用同一个异常开关编译。** 头文件里的内联函数在两种开关下
 是两份不同的定义，混用是静默的 ODR 违规。`CO2_HAS_EXCEPTIONS` 不能手动定义，定义了就

@@ -511,6 +511,8 @@ struct CoroutineFrame
             "the coroutine frame must stay standard-layout so that the header, "
             "the prefix and the frame share one address");
         auto frameAllocator = FrameAllocator{allocator};
+        // 返回空：分配来源以返回空报告了失败，由 startCoroutineWith 决定交出失败对象还是
+        // 报告契约违规。
         auto* const storage = allocate(frameAllocator);
         if (storage == nullptr) return nullptr;
 
@@ -659,8 +661,10 @@ Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame) {
     return Return(std::move(returned));
 }
 
-// 空指针检查只在 promise 提供 get_return_object_on_allocation_failure 时存在：没有它时
-// Frame::create 以 bad_alloc 报告失败、从不返回空，MSVC 会把这个分支判成不可达（C4702）。
+// Frame::create 返回空：分配来源以返回空报告了失败——promise 的 operator new，或者
+// 不抛异常、返回空的 allocator（禁用异常的工程里常见，开着异常时也照样接受）。
+//
+// promise 提供 get_return_object_on_allocation_failure 时交出失败对象。
 template <class Return, class Promise, class Params, class Body, class Allocator>
 Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
                           std::true_type) {
@@ -668,9 +672,15 @@ Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* cons
     return runRamp<Return>(*frame);
 }
 
+// 没有失败对象：标准假定分配函数以抛出报告失败，返回空是未定义行为。这里报告契约
+// 违规，而不是在空指针上构造帧。开着异常、allocator 抛 bad_alloc 时走不到这里
+// （异常直接传给调用方）；以返回空报告失败的 allocator 两种构建下都会走到。
 template <class Return, class Promise, class Params, class Body, class Allocator>
 Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
                           std::false_type) {
+    if (frame == nullptr)
+        CO2_CONTRACT_FAIL("co2 coroutine frame allocation returned null, and the promise "
+                          "has no get_return_object_on_allocation_failure()");
     return runRamp<Return>(*frame);
 }
 

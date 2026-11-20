@@ -132,8 +132,9 @@ promise 不受影响。
   `Continuation::setException`、`GeneratorPromise` 里存异常的成员。
 - 把异常接成错误的三处：`asResult` 对 `await_resume()` 的 catch、`Task` 取值时移动构造
   的 catch、`Continuation::operator()` 构造结果时的 catch。
-- 靠接住 `bad_alloc` 触发 `get_return_object_on_allocation_failure` 的那条路；promise
-  的 `operator new` 返回空的那条路保留。
+- 靠接住 `bad_alloc` 触发 `get_return_object_on_allocation_failure` 的那条路。分配来源
+  （promise 的 `operator new` 或 allocator）返回空的那条路保留：有失败对象就交出它，
+  没有就是契约违规。
 
 `Error::raise()` 在这种构建里是契约违规。它只在错误无处可去时被调用：到了根
 （`syncWait` / `join`）、到了没有 `return_error()` 的 promise、或者经由一个只转发标准

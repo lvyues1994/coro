@@ -961,6 +961,74 @@ void explicitAllocatorIsUsedForTheFrame() {
     CHECK(stats.deallocations == 1);
 }
 
+// 没有 promise operator new、有 get_return_object_on_allocation_failure 的 promise，帧由
+// 调用方的 allocator 分配，allocator 以返回空报告失败（禁用异常的工程里常见；开着异常时
+// 也照样接受）：拿到失败对象，而不是在空指针上构造帧。
+template <class Value> struct NullOnDemandAllocator {
+    using value_type = Value;
+    bool* failNext;
+    explicit NullOnDemandAllocator(bool& failNext_) noexcept : failNext{&failNext_} {}
+    template <class U>
+    NullOnDemandAllocator(NullOnDemandAllocator<U> const& other) noexcept
+        : failNext{other.failNext} {}
+    Value* allocate(std::size_t const count) noexcept {
+        if (*failNext) return nullptr;
+        return static_cast<Value*>(std::malloc(count * sizeof(Value)));
+    }
+    void deallocate(Value* const pointer, std::size_t) noexcept { std::free(pointer); }
+    template <class U> struct rebind { using other = NullOnDemandAllocator<U>; };
+};
+
+struct FallibleTask {
+    struct promise_type {
+        static FallibleTask get_return_object_on_allocation_failure() noexcept {
+            return FallibleTask{nullptr};
+        }
+        FallibleTask get_return_object() noexcept {
+            return FallibleTask{co2::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+
+    co2::coroutine_handle<promise_type> handle;
+
+    explicit FallibleTask(co2::coroutine_handle<promise_type> const handle_) noexcept
+        : handle{handle_} {}
+    FallibleTask(FallibleTask&& other) noexcept : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    FallibleTask(FallibleTask const&) = delete;
+    FallibleTask& operator=(FallibleTask const&) = delete;
+    FallibleTask& operator=(FallibleTask&&) = delete;
+    ~FallibleTask() {
+        if (handle) handle.destroy();
+    }
+};
+
+auto fallibleAllocated(NullOnDemandAllocator<unsigned char> allocator)
+    CO2_BEG_WITH_ALLOCATOR(FallibleTask, allocator, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+void anAllocatorReturningNullYieldsTheFailureObject() {
+    auto failNext = false;
+    {
+        auto task = fallibleAllocated(NullOnDemandAllocator<unsigned char>{failNext});
+        CHECK(static_cast<bool>(task.handle));
+        task.handle.resume();
+        CHECK(task.handle.done());
+    }
+    failNext = true;
+    auto const failed = fallibleAllocated(NullOnDemandAllocator<unsigned char>{failNext});
+    CHECK(not failed.handle);
+}
+
 // ---------------------------------------------------------------------------
 // 成员函数协程（CO2_BEG_MEMBER）。标准把隐式对象参数当作第一个协程参数：promise 的
 // 构造函数先收到 *this（左值），然后才是其余参数。协程体是局部类的成员函数，访问不到
@@ -1294,6 +1362,7 @@ int main() {
     handleRoundTripsThroughPromiseAndAddress();
     promiseOperatorNewAndAllocationFailureAreHonored();
     explicitAllocatorIsUsedForTheFrame();
+    anAllocatorReturningNullYieldsTheFailureObject();
     memberCoroutinesReceiveTheObjectAsTheirFirstParameter();
     memberCoroutinesAcceptAnExplicitAllocator();
     byValueParametersAreMovedIntoTheFrameExactlyOnce();
