@@ -366,6 +366,26 @@ struct TaskAccess {
         return task.handle && task.handle.done();
     }
 
+    // 帧本身（不拥有）。借用等待者记它而不是 Task 对象的地址：持有 Task 的对象被移动时
+    // 帧不动。
+    template <class T>
+    static coroutine_handle<TaskPromise<T>> frameOf(Task<T>& task) noexcept {
+        return task.handle;
+    }
+
+    template <class T>
+    static T takeResultOf(coroutine_handle<TaskPromise<T>> const frame) {
+        CO2_CONTRACT_CHECK(frame && frame.done());
+        return frame.promise().result();
+    }
+
+    template <class T>
+    static Completion
+    completionOfFrame(coroutine_handle<TaskPromise<T>> const frame) noexcept {
+        CO2_CONTRACT_CHECK(frame && frame.done());
+        return frame.promise().completion();
+    }
+
     template <class T> static T takeResult(Task<T>& task) {
         CO2_CONTRACT_CHECK(task.handle && task.handle.done());
         return task.handle.promise().result();

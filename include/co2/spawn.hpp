@@ -102,9 +102,11 @@ inline FrameHeader* JoinCompletion::complete(FrameHeader* const header) {
 struct JoinHandleAccess;
 
 // 等待 JoinHandle：不拥有任何东西。就绪判断放在 await_suspend 里，只拿一次锁。
+// 记任务帧，不记 JoinHandle 里 Task 成员的地址：借用等待挂起期间 JoinHandle 被移动
+// （新旧都活着）时，帧不动，等待者照样取得到结果。
 template <class T> struct JoinAwaiter {
     JoinState* state;
-    Task<T>* task;
+    coroutine_handle<TaskPromise<T>> frame;
 
     bool await_ready() const noexcept { return false; }
 
@@ -116,10 +118,12 @@ template <class T> struct JoinAwaiter {
         return true;
     }
 
-    T await_resume() { return TaskAccess::takeResult(*task); }
+    T await_resume() { return TaskAccess::takeResultOf(frame); }
 
     // 被 spawn 的 Task 出错或已停止：等待它的协程以同样的结果结束。
-    Completion await_completion() noexcept { return TaskAccess::completionOf(*task); }
+    Completion await_completion() noexcept {
+        return TaskAccess::completionOfFrame(frame);
+    }
 };
 
 } // namespace detail
@@ -197,7 +201,7 @@ template <class T> struct JoinHandle {
 
     detail::JoinAwaiter<T> awaiter() noexcept {
         CO2_CONTRACT_CHECK(state != nullptr);
-        return detail::JoinAwaiter<T>{state, &task};
+        return detail::JoinAwaiter<T>{state, detail::TaskAccess::frameOf(task)};
     }
 
     void reset() noexcept {
