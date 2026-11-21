@@ -526,6 +526,37 @@ static_assert(
     not std::is_constructible<co2::Result<ImplicitFromErrc>, sample::Errc>::value,
     "an implicitly constructible T still makes the enum ambiguous");
 
+// T 只能由某一种值类别的枚举隐式构造（codex3#8）：按实参本身的值类别判断。实参能隐式
+// 变成 T 时与 ImplicitFromErrc 一样二义；不能时照常构造出"错误"。
+struct ImplicitFromErrcRvalue {
+    ImplicitFromErrcRvalue(sample::Errc&& from) noexcept : code{from} {}
+    sample::Errc code;
+};
+
+struct ImplicitFromErrcLvalue {
+    ImplicitFromErrcLvalue(sample::Errc& from) noexcept : code{from} {}
+    sample::Errc code;
+};
+
+static_assert(
+    not std::is_constructible<co2::Result<ImplicitFromErrcRvalue>, sample::Errc>::value,
+    "a T implicitly constructible from an rvalue enum makes an rvalue enum ambiguous");
+static_assert(
+    not std::is_constructible<co2::Result<ImplicitFromErrcLvalue>, sample::Errc&>::value,
+    "a T implicitly constructible from an lvalue enum makes an lvalue enum ambiguous");
+
+void anErrorEnumMakesAnErrorWhenTCannotTakeThatValueCategory() {
+    sample::Errc lvalue = sample::Errc::gone;
+    co2::Result<ImplicitFromErrcRvalue> const fromLvalue{lvalue};
+    CHECK(fromLvalue.hasError() && fromLvalue.error().code() == sample::Errc::gone);
+    co2::Result<ImplicitFromErrcLvalue> const fromRvalue{sample::Errc::retry_later};
+    CHECK(fromRvalue.hasError() &&
+          fromRvalue.error().code() == sample::Errc::retry_later);
+    sample::Errc const constLvalue = sample::Errc::gone;
+    co2::Result<ImplicitFromErrcLvalue> const fromConst{constLvalue};
+    CHECK(fromConst.hasError());
+}
+
 void anErrorEnumMakesAnErrorWhenTIsOnlyExplicitlyConstructibleFromIt() {
     auto const loaded = loadExplicit();
     CHECK(loaded.hasError());
@@ -832,6 +863,7 @@ int main() {
     aResultOfErrorCodeRequiresExplicitDisambiguationAndSupportsRvalueError();
     anUnscopedErrorEnumStillMakesAnErrorForArithmeticValues();
     anErrorEnumMakesAnErrorWhenTIsOnlyExplicitlyConstructibleFromIt();
+    anErrorEnumMakesAnErrorWhenTCannotTakeThatValueCategory();
     unitIsAnEmptyValue();
     resultsAndOptionalsIgnoreAnOverloadedAddressOf();
     containersOfNonCopyableOptionalsAndResultsGrowByMoving();

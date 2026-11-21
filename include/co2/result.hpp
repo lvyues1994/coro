@@ -59,12 +59,17 @@ template <class T> struct Result {
     // 只看类类型：算术类型 T 也能由非作用域枚举隐式转换（整型提升），但那不是 T 声明了
     // 接受错误码。若不分类别一概让位，Result<int> r = my::timed_out; 就会悄悄变成
     // 值 110。
-    template <class Enum,
+    //
+    // 按实参本身的值类别判断（codex3#8）：转发引用接住实参，检查 E&& 能否隐式变成 T。
+    // 之前按值接收、只查 Enum const&，T 只接受 Enum&&（或非 const 的 Enum&）时查不到
+    // 转换，枚举构造函数留下并以精确匹配胜出，本该二义的构造静默成了"错误"。代价：
+    // 转发引用绑不了位域，位域里的枚举要先复制出来再传（否则编译报错，不会静默）。
+    template <class E, class Enum = typename std::decay<E>::type,
               class = typename std::enable_if<
                   std::is_error_code_enum<Enum>::value &&
                   not(std::is_class<T>::value &&
-                      std::is_convertible<Enum const&, T>::value)>::type>
-    Result(Enum const code) noexcept : Result{Error{code}} {}
+                      std::is_convertible<E&&, T>::value)>::type>
+    Result(E&& code) noexcept : Result{Error{code}} {}
 
     static Result stopped() noexcept { return Result{Stopped{}}; }
 
