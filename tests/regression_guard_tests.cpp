@@ -433,6 +433,11 @@ void aThrowingConversionTemporaryLeavesTheValueOwned() {
 // 除了隐式转换出的实参（上面的 Ticket），T 的复制 / 移动构造函数的默认实参也是这样的
 // 临时对象：Tracked 的复制 / 移动构造带一个析构可能抛出的 Extra。容器必须照常销毁已经
 // 构造好的元素：live 回到 0。没有异常时无从抛出，整组不参加。
+//
+// Extra 以 const& 接收（codex6#4）：按值的形参在 MS ABI 下由被调用方析构，Extra 的析构
+// 就在这些 noexcept 构造函数里抛出，直接 terminate；Itanium ABI 下由调用方在完整表达式
+// 末尾析构，测试才碰巧成立。绑定到引用形参的临时对象在两种 ABI 下都属于调用方的完整
+// 表达式，与库里那些临时对象的处境一致。
 
 #if CO2_HAS_EXCEPTIONS
 
@@ -452,8 +457,8 @@ struct Extra {
 
 struct Tracked {
     Tracked() noexcept { ++live; }
-    Tracked(Tracked const&, Extra = {}) noexcept { ++live; }
-    Tracked(Tracked&&, Extra = {}) noexcept { ++live; }
+    Tracked(Tracked const&, Extra const& = {}) noexcept { ++live; }
+    Tracked(Tracked&&, Extra const& = {}) noexcept { ++live; }
     Tracked& operator=(Tracked const&) = delete;
     ~Tracked() { --live; }
 };
@@ -472,7 +477,7 @@ template <class Action> int thrownBy(Action action) {
 // operator_co_await 交出的右值移动构造它，这时 Extra 才抛出。
 template <std::size_t Size, std::size_t Align> struct alignas(Align) TrackedAwaiter {
     TrackedAwaiter() noexcept { ++live; }
-    TrackedAwaiter(TrackedAwaiter&&, Extra = {}) noexcept { ++live; }
+    TrackedAwaiter(TrackedAwaiter&&, Extra const& = {}) noexcept { ++live; }
     TrackedAwaiter& operator=(TrackedAwaiter const&) = delete;
     ~TrackedAwaiter() { --live; }
     bool await_ready() const noexcept { return true; }
@@ -570,7 +575,7 @@ struct HandWrittenParams {};
 // 误报，见 codex5 核验报告，所以不放进这个也以 -fno-elide-constructors 编译的文件。）
 struct CopiedCallable {
     CopiedCallable() noexcept { ++live; }
-    CopiedCallable(CopiedCallable const&, Extra = {}) noexcept { ++live; }
+    CopiedCallable(CopiedCallable const&, Extra const& = {}) noexcept { ++live; }
     CopiedCallable(CopiedCallable&&) noexcept { ++live; }
     CopiedCallable& operator=(CopiedCallable const&) = delete;
     ~CopiedCallable() { --live; }
