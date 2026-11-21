@@ -67,23 +67,37 @@ template <class T> struct HeapObject {
     }
 
   private:
+    // 两个版本都把 new 表达式给出的指针在同一个完整表达式里交给守卫（codex5#4）：T 的
+    // 移动 / 复制构造函数若带默认实参，那个临时对象在 T 构造好之后才析构，它抛出时守卫
+    // 销毁 T、归还内存。T 的构造本身抛出时赋值不会求值：new 表达式自己归还内存（非超
+    // 对齐），或守卫只归还整块（超对齐）。用守卫而不是 try / catch：同一份代码在禁用
+    // 异常的构建里也能编译。
     template <class Value> static T* createImpl(Value&& value, std::false_type) {
-        return new T(std::forward<Value>(value));
+        struct DeleteOnFailure {
+            T* object;
+            ~DeleteOnFailure() { delete object; }
+        } guard{nullptr};
+        guard.object = new T(std::forward<Value>(value));
+        auto* const object = guard.object;
+        guard.object = nullptr;
+        return object;
     }
 
     template <class Value> static T* createImpl(Value&& value, std::true_type) {
         void* const block =
             ::operator new(overAlignedBlockSize(sizeof(T), alignof(T)));
-        // T 的构造抛出时归还整块。用守卫而不是 try / catch：同一份代码在禁用异常的
-        // 构建里也能编译。
         struct ReleaseOnFailure {
             void* block;
+            T* object;
             ~ReleaseOnFailure() {
+                if (object != nullptr) object->~T();
                 if (block != nullptr) ::operator delete(block);
             }
-        } guard{block};
-        auto* const object = ::new (placeOverAligned(block, sizeof(T), alignof(T)))
+        } guard{block, nullptr};
+        guard.object = ::new (placeOverAligned(block, sizeof(T), alignof(T)))
             T(std::forward<Value>(value));
+        auto* const object = guard.object;
+        guard.object = nullptr;
         guard.block = nullptr;
         return object;
     }

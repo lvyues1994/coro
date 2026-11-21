@@ -124,13 +124,19 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
         HeapObject<T>::destroy(*::co2::detail::launderPointer(static_cast<T**>(slot)));
     }
 
+    // 登记析构与 placement new 在同一个完整表达式里（codex5#4）：T 的移动 / 复制构造函数
+    // 若带默认实参，那个临时对象在完整表达式末尾、awaiter 构造好之后才析构，它抛出时槽
+    // 必须已经知道怎么销毁 awaiter。构造本身抛出时登记不会求值。
     template <class T, class Value> T& emplaceImpl(Value&& value, std::true_type) {
-        auto* const result =
-            ::new (static_cast<void*>(storage)) T(std::forward<Value>(value));
-        registerDestroy<T>(NeedsNoDestroy<T>{});
+        T* result;
+        static_cast<void>(
+            (static_cast<void>(result = ::new (static_cast<void*>(storage))
+                                   T(std::forward<Value>(value))),
+             registerDestroy<T>(NeedsNoDestroy<T>{})));
         return *result;
     }
 
+    // 同样的临时对象出现在 HeapObject::create 里，由它自己的守卫处理。
     template <class T, class Value> T& emplaceImpl(Value&& value, std::false_type) {
         auto* const object = HeapObject<T>::create(std::forward<Value>(value));
         ::new (static_cast<void*>(storage)) T* {object};

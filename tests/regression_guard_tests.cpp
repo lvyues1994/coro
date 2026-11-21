@@ -6,6 +6,7 @@
 // 暴露；再以 -O0 编一份，引用绑定到只声明不定义的静态常量这类 ODR 使用，开了优化会被
 // 内联掉，只有 -O0 才在链接时报出来。
 
+#include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
@@ -458,6 +459,39 @@ template <class Action> int thrownBy(Action action) {
     return 0;
 }
 
+// awaiter 移进帧的 awaiter 槽：内联（小）、堆上（大）、堆上且超对齐三条路。槽从
+// operator_co_await 交出的右值移动构造它，这时 Extra 才抛出。
+template <std::size_t Size, std::size_t Align> struct alignas(Align) TrackedAwaiter {
+    TrackedAwaiter() noexcept { ++live; }
+    TrackedAwaiter(TrackedAwaiter&&, Extra = Extra{}) noexcept { ++live; }
+    TrackedAwaiter& operator=(TrackedAwaiter const&) = delete;
+    ~TrackedAwaiter() { --live; }
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return 1; }
+    unsigned char bytes[Size];
+};
+
+template <class Awaiter> struct ArmsWhenAwaited {
+    Awaiter&& operator_co_await() && noexcept {
+        extraThrows = true;
+        return std::move(awaiter);
+    }
+    Awaiter awaiter;
+};
+
+template <class Awaiter> auto awaitsTracked() CO2_BEG(co2::Task<int>, ()) {
+    CO2_AWAIT(ArmsWhenAwaited<Awaiter>{});
+    CO2_RETURN(1);
+}
+CO2_END
+
+template <class Awaiter> bool awaitingCleansUp() {
+    live = 0;
+    auto const result = co2::syncWait(co2::asResult(awaitsTracked<Awaiter>()));
+    return result.has_value() and result->hasError() and live == 0;
+}
+
 } // namespace default_argument
 
 #endif
@@ -487,6 +521,11 @@ void aThrowingTemporaryAfterConstructionLeavesNothingBehind() {
               }) == 43);
     }
     CHECK(live == 0);
+
+    // codex5#4：awaiter 槽的三条路。
+    CHECK((awaitingCleansUp<TrackedAwaiter<8, alignof(void*)>>()));
+    CHECK((awaitingCleansUp<TrackedAwaiter<1024, alignof(void*)>>()));
+    CHECK((awaitingCleansUp<TrackedAwaiter<64, 4 * alignof(std::max_align_t)>>()));
 #endif
 }
 
