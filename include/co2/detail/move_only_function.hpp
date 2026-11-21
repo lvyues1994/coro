@@ -42,7 +42,10 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
                std::is_nothrow_move_constructible<F>::value;
     }
 
-    MoveOnlyFunction() noexcept = default;
+    // 用户提供的空构造函数而不是 = default（codex6#5）：下面的构造函数委托给它，委托是
+    // 值初始化；默认构造函数不是用户提供的时，值初始化先把整个对象（含内联存储）清零，
+    // GCC 多出 pxor 与两次写栈。ops 照样由它的默认成员初始化式置空。
+    MoveOnlyFunction() noexcept {}
 
     // 与 std::function 一样隐式：任何可调用对象都能直接交给它。
     template <class F, class Decayed = typename std::decay<F>::type,

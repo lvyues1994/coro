@@ -20,7 +20,10 @@ template <class T> struct ResultStorage {
     static_assert(not std::is_const<T>::value && not std::is_volatile<T>::value,
                   "ResultStorage<T> cannot hold cv-qualified objects");
 
-    ResultStorage() noexcept = default;
+    // 用户提供的空构造函数而不是 = default（codex6#5）：移动构造委托给它，委托是值初始化；
+    // = default 时值初始化先把 sizeof(T) 字节的存储整个清零。engaged 照样由它的默认成员
+    // 初始化式置为 false。
+    ResultStorage() noexcept {}
 
     // 先委托给默认构造（codex5 扫描，同 codex5#2）：T 的移动构造函数若带默认实参，那个
     // 临时对象在值构造好之后才析构；委托完成后本对象已构造，异常退出时析构函数照常运行。

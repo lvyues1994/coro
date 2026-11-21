@@ -1077,6 +1077,31 @@ void resultsOfAListStayWhatTheyAre() {
 #endif
 }
 
+// ---- codex6#5：被委托的默认构造函数是用户提供的 ----
+//
+// MoveOnlyFunction 的转换构造与 ResultStorage 的移动构造委托给默认构造函数（codex5
+// 扫描）。委托是值初始化：默认构造函数不是用户提供的（= default）时，值初始化先把整个
+// 对象清零，内联存储 / 值存储也被写一遍——GCC 多出 pxor 与写栈，ResultStorage 写满
+// sizeof(T) 字节。指令数看不出来的地方用这个性质钉住：两者的存储字节数组没有默认成员
+// 初始化式，所以"能默认初始化一个 const 对象"（new const T 合法）恰好等价于默认构造
+// 函数是用户提供的。
+
+template <class T, class = void> struct HasUserProvidedDefault : std::false_type {};
+template <class T>
+struct HasUserProvidedDefault<T, decltype(static_cast<void>(new const T))>
+    : std::true_type {};
+
+struct SixtyFourBytes {
+    unsigned char bytes[64];
+};
+
+static_assert(HasUserProvidedDefault<co2::detail::MoveOnlyFunction<int()>>::value,
+              "MoveOnlyFunction() must be user-provided: delegating to it must not zero "
+              "the inline storage");
+static_assert(HasUserProvidedDefault<co2::detail::ResultStorage<SixtyFourBytes>>::value,
+              "ResultStorage() must be user-provided: delegating to it must not zero "
+              "the value storage");
+
 } // namespace
 
 int main() {
