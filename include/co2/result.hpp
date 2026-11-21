@@ -48,9 +48,8 @@ template <class T> struct Result {
     // 错误码枚举直接构造出"错误"，理由同 Error 的枚举构造函数。
     //
     // 例外：T 是能由这个枚举**隐式**转换得到的类类型（典型是
-    // Result<std::error_code>）时不提供它。否则 Result<std::error_code>{errc} 静默成了
-    // "错误"，而调用方多半想要的是值；去掉之后 Result(T) 与 Result(Error) 同为一次用户
-    // 定义转换，构造是二义的，调用方必须写明 T{code} 或 Error{code}。
+    // Result<std::error_code>）时构造编不过。否则 Result<std::error_code>{errc} 静默成了
+    // "错误"，而调用方多半想要的是值；调用方必须写明 T{code} 或 Error{code}。
     //
     // 只看隐式转换：T 只有 explicit T(Enum) 时，枚举本来就不能隐式变成 T，Result(T)
     // 在这里不可行；若也让位，return Errc::gone; 从 Result<T> 返回错误就编不过了
@@ -60,16 +59,22 @@ template <class T> struct Result {
     // 接受错误码。若不分类别一概让位，Result<int> r = my::timed_out; 就会悄悄变成
     // 值 110。
     //
-    // 按实参本身的值类别判断（codex3#8）：转发引用接住实参，检查 E&& 能否隐式变成 T。
-    // 之前按值接收、只查 Enum const&，T 只接受 Enum&&（或非 const 的 Enum&）时查不到
-    // 转换，枚举构造函数留下并以精确匹配胜出，本该二义的构造静默成了"错误"。代价：
-    // 转发引用绑不了位域，位域里的枚举要先复制出来再传（否则编译报错，不会静默）。
+    // 按实参本身的值类别判断（codex3#8），但构造函数本身按值接收（codex4#1）：按值时
+    // 静态常量（static constexpr Errc fallback）只读值、不被 odr-use，类外不定义也能
+    // 链接；位域里的枚举也能直接传。值类别交给下面那个删除的转发引用重载：只在实参
+    // 本身（E&&）能隐式变成类类型 T 时参与，与按值的构造同为精确匹配、谁也不比谁更
+    // 特殊，构造于是编不过——与 Result<std::error_code>{errc} 一样要求写明 T{code} 或
+    // Error{code}。它不参与时只剩按值的这一个，照常构造出"错误"。被删除的重载从不被
+    // 调用，引用也就从不绑定。
+    template <class Enum, class = typename std::enable_if<
+                              std::is_error_code_enum<Enum>::value>::type>
+    Result(Enum const code) noexcept : Result{Error{code}} {}
+
     template <class E, class Enum = typename std::decay<E>::type,
               class = typename std::enable_if<
-                  std::is_error_code_enum<Enum>::value &&
-                  not(std::is_class<T>::value &&
-                      std::is_convertible<E&&, T>::value)>::type>
-    Result(E&& code) noexcept : Result{Error{code}} {}
+                  std::is_error_code_enum<Enum>::value && std::is_class<T>::value &&
+                  std::is_convertible<E&&, T>::value>::type>
+    Result(E&& code) = delete;
 
     static Result stopped() noexcept { return Result{Stopped{}}; }
 

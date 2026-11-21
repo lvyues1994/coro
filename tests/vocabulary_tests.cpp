@@ -557,6 +557,33 @@ void anErrorEnumMakesAnErrorWhenTCannotTakeThatValueCategory() {
     CHECK(fromConst.hasError());
 }
 
+// 类内的静态枚举常量（类外不定义）与位域里的枚举（codex4#1）：枚举构造函数按值接收，
+// 只读值，不 odr-use 常量，也不绑定位域。1b6ab7a 用转发引用接收，前者在 -O0 下链接
+// 失败（undefined reference），后者编译失败。
+struct StatusWithFallback {
+    static constexpr sample::Errc fallback = sample::Errc::gone;
+    static constexpr legacy::basic_errors legacyFallback = legacy::timed_out;
+};
+
+struct PackedStatus {
+    legacy::basic_errors code : 8;
+};
+
+co2::Result<int> loadFallback() { return StatusWithFallback::fallback; }
+co2::Result<int> loadLegacyFallback() { return StatusWithFallback::legacyFallback; }
+
+void anErrorEnumConstantOrBitFieldMakesAnError() {
+    auto const fallback = loadFallback();
+    CHECK(fallback.hasError() && fallback.error().code() == sample::Errc::gone);
+    auto const legacyFallback = loadLegacyFallback();
+    CHECK(legacyFallback.hasError() &&
+          legacyFallback.error().code() == legacy::timed_out); // 不是值 110
+
+    PackedStatus packed{legacy::timed_out}; // 非 const：转发引用推导出 basic_errors&
+    co2::Result<int> const fromBitField{packed.code};
+    CHECK(fromBitField.hasError() && fromBitField.error().code() == legacy::timed_out);
+}
+
 void anErrorEnumMakesAnErrorWhenTIsOnlyExplicitlyConstructibleFromIt() {
     auto const loaded = loadExplicit();
     CHECK(loaded.hasError());
@@ -864,6 +891,7 @@ int main() {
     anUnscopedErrorEnumStillMakesAnErrorForArithmeticValues();
     anErrorEnumMakesAnErrorWhenTIsOnlyExplicitlyConstructibleFromIt();
     anErrorEnumMakesAnErrorWhenTCannotTakeThatValueCategory();
+    anErrorEnumConstantOrBitFieldMakesAnError();
     unitIsAnEmptyValue();
     resultsAndOptionalsIgnoreAnOverloadedAddressOf();
     containersOfNonCopyableOptionalsAndResultsGrowByMoving();
