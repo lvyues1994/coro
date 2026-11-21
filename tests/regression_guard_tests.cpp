@@ -7,8 +7,10 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <type_traits>
 
 #include "co2/as_result.hpp"
+#include "co2/completion.hpp"
 #include "co2/config.hpp"
 #include "co2/coroutine.hpp"
 #include "co2/dsl.hpp"
@@ -164,10 +166,39 @@ void implicitSuspendTemporariesLiveUntilTheFirstAwaitReady() {
     runsWithoutSuspending<NeverSuspend, Guarded>();
 }
 
+// ---- codex4#6：asResult 问完成方式时不经参数依赖查找 ----
+//
+// awaiter 所在命名空间里有与库内辅助函数同名、参数更匹配的函数时，库不能选中它。
+
+namespace same_name {
+
+struct Awaiter {
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return 7; }
+};
+
+// 比 co2::detail::completionOf(Awaiter&, std::false_type) 更匹配（非模板）。
+co2::Completion completionOf(Awaiter&, std::false_type) noexcept {
+    return co2::Completion::stopped();
+}
+
+} // namespace same_name
+
+void asResultIgnoresSameNameFunctionsOfTheAwaiter() {
+    same_name::Awaiter awaiter;
+    CHECK(same_name::completionOf(awaiter, std::false_type{}).isStopped());
+    auto const plain = co2::syncWait(same_name::Awaiter{});
+    CHECK(plain.has_value() and *plain == 7);
+    auto const wrapped = co2::syncWait(co2::asResult(same_name::Awaiter{}));
+    CHECK(wrapped.has_value() and wrapped->hasValue() and wrapped->value() == 7);
+}
+
 } // namespace
 
 int main() {
     aThrowingLaunchTemporaryStillDestroysTheInnerAwaiter();
     implicitSuspendTemporariesLiveUntilTheFirstAwaitReady();
+    asResultIgnoresSameNameFunctionsOfTheAwaiter();
     std::cout << "regression guard tests passed\n";
 }

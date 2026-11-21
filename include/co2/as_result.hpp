@@ -194,8 +194,10 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
 #if CO2_HAS_EXCEPTIONS
         if (launchFailure) return ResultType{Error{std::move(launchFailure)}};
 #endif
-        auto completion =
-            completionOf(inner, typename HasAwaitCompletion<Inner>::type{});
+        // 写全限定名（codex4#6）：不限定的调用会经参数依赖查找，把内层 awaiter 所在命名
+        // 空间里同名的函数也拉进候选，它更匹配时就顶替了这里的判断。
+        auto completion = ::co2::detail::completionOf(
+            inner, typename HasAwaitCompletion<Inner>::type{});
         if (completion.isStopped()) return ResultType::stopped();
         if (completion.hasError()) return ResultType{std::move(completion).error()};
 #if CO2_HAS_EXCEPTIONS
