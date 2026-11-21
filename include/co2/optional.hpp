@@ -237,10 +237,15 @@ template <class T> struct optional {
     }
 
     // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。
+    //
+    // engaged 与 placement new 在同一个完整表达式里置位（codex4 扫描，同 codex4#3）：T 的
+    // 构造函数要经隐式转换取实参时，转换出的临时对象在完整表达式末尾才析构，它的析构抛出
+    // 时 T 已经构造好，optional 必须知道。
     template <class... Args> T& construct(Args&&... args) {
-        auto* const object =
-            ::new (static_cast<void*>(bytes)) T(std::forward<Args>(args)...);
-        engaged = true;
+        T* object;
+        engaged = (static_cast<void>(object = ::new (static_cast<void*>(bytes))
+                                         T(std::forward<Args>(args)...)),
+                   true);
         return *object;
     }
 

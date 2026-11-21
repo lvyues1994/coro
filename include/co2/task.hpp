@@ -108,10 +108,14 @@ template <class T> struct TaskPromise {
     // 才能匹配（std 的 return_value 是非模板的 T&& / T const&，同样接受它）。
     template <class Value = T, class U = T,
               class = typename std::enable_if<not std::is_void<U>::value>::type>
+    //
+    // state 与构造在同一个完整表达式里置位（codex4 扫描）：U 的构造函数经隐式转换取实参
+    // 时，转换出的临时对象的析构若抛出，值已经构造好，fail() 要看到 state 为 value 才会
+    // 先销毁它。
     void return_value(Value&& value) {
-        ::new (static_cast<void*>(std::addressof(storage.value)))
-            U(std::forward<Value>(value));
-        state = TaskState::value;
+        void* const at = std::addressof(storage.value);
+        state = (static_cast<void>(::new (at) U(std::forward<Value>(value))),
+                 TaskState::value);
     }
 
     template <class U = T,

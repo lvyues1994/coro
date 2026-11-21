@@ -28,9 +28,11 @@ template <class T> struct LateInit {
 
     template <class... Args> T& emplace(Args&&... args) {
         CO2_CONTRACT_CHECK(not engaged);
-        auto* const value =
-            ::new (static_cast<void*>(bytes)) T(std::forward<Args>(args)...);
-        engaged = true;
+        // engaged 与构造在同一个完整表达式里置位，见 optional 的 construct。
+        T* value;
+        engaged = (static_cast<void>(value = ::new (static_cast<void*>(bytes))
+                                         T(std::forward<Args>(args)...)),
+                   true);
         return *value;
     }
 

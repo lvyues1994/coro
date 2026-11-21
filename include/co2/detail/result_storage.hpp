@@ -79,9 +79,11 @@ template <class T> struct ResultStorage {
 
     template <class... Args> T& emplace(Args&&... args) {
         assert(not engaged);
-        auto* const result =
-            ::new (static_cast<void*>(bytes)) T(std::forward<Args>(args)...);
-        engaged = true;
+        // engaged 与构造在同一个完整表达式里置位，见 optional 的 construct。
+        T* result;
+        engaged = (static_cast<void>(result = ::new (static_cast<void*>(bytes))
+                                         T(std::forward<Args>(args)...)),
+                   true);
         return *result;
     }
 

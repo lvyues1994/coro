@@ -14,6 +14,7 @@
 #include "co2/completion.hpp"
 #include "co2/config.hpp"
 #include "co2/coroutine.hpp"
+#include "co2/detail/result_storage.hpp"
 #include "co2/dsl.hpp"
 #include "co2/optional.hpp"
 #include "co2/stop_token.hpp"
@@ -268,6 +269,89 @@ void libraryCallsIgnoreSameNameFunctionsOfUserTypes() {
     CHECK(hijack::calls == 0);
 }
 
+// ---- codex4 全库扫描：构造与状态标志在同一个完整表达式里 ----
+//
+// T 的构造函数要经隐式转换取实参时（Target(Ticket const&) 收到 Source），转换出的
+// Ticket 临时对象在完整表达式末尾才析构。它的析构抛出时 Target 已经构造好，容器必须
+// 记得它，之后照常析构。没有异常时无从抛出，整组不参加。
+
+#if CO2_HAS_EXCEPTIONS
+
+namespace conversion_temporary {
+
+int liveTargets = 0;
+bool ticketThrows = false;
+
+struct Source {};
+
+struct Ticket {
+    Ticket(Source) noexcept {} // 有意隐式：经转换得到实参
+    Ticket(Ticket const&) noexcept = default;
+    Ticket& operator=(Ticket const&) = delete;
+    ~Ticket() noexcept(false) {
+        if (ticketThrows) {
+            ticketThrows = false;
+            throw 42;
+        }
+    }
+};
+
+struct Target {
+    Target(Ticket const&) noexcept { ++liveTargets; } // 有意隐式
+    Target(Target const&) noexcept { ++liveTargets; }
+    Target& operator=(Target const&) = delete;
+    ~Target() { --liveTargets; }
+};
+
+auto returnsAConvertedTarget() CO2_BEG(co2::Task<Target>, ()) {
+    ticketThrows = true;
+    CO2_RETURN(Source{});
+}
+CO2_END
+
+} // namespace conversion_temporary
+
+#endif
+
+void aThrowingConversionTemporaryLeavesTheValueOwned() {
+#if CO2_HAS_EXCEPTIONS
+    using namespace conversion_temporary;
+    liveTargets = 0;
+    {
+        co2::optional<Target> target;
+        ticketThrows = true;
+        try {
+            target.emplace(Source{});
+        } catch (int) {
+        }
+        CHECK(target.has_value());
+        CHECK(liveTargets == 1);
+    }
+    CHECK(liveTargets == 0);
+
+    {
+        co2::detail::ResultStorage<Target> stored;
+        ticketThrows = true;
+        try {
+            stored.emplace(Source{});
+        } catch (int) {
+        }
+        CHECK(stored.hasValue());
+    }
+    CHECK(liveTargets == 0);
+
+    // CO2_RETURN 里抛出：值已经写入，换成错误之前要先销毁它。
+    auto failed = false;
+    try {
+        static_cast<void>(co2::syncWait(returnsAConvertedTarget()));
+    } catch (int) {
+        failed = true;
+    }
+    CHECK(failed);
+    CHECK(liveTargets == 0);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -275,5 +359,6 @@ int main() {
     implicitSuspendTemporariesLiveUntilTheFirstAwaitReady();
     asResultIgnoresSameNameFunctionsOfTheAwaiter();
     libraryCallsIgnoreSameNameFunctionsOfUserTypes();
+    aThrowingConversionTemporaryLeavesTheValueOwned();
     std::cout << "regression guard tests passed\n";
 }
