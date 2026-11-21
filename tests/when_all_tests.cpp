@@ -501,6 +501,21 @@ void repeatedWhenAllDoesNotLeakOrCorrupt() {
     }
 }
 
+// 启动前移动元组形式的 whenAll（codex#5）：移动只转移 tasks 与 state，不读从未写过的
+// children；被移走的对象和最终被等待的对象都要正常析构、结果完整。
+void tupleWhenAllMovedBeforeStartCollectsEveryResult() {
+    using Awaitable = decltype(co2::whenAll(value(1), text("")));
+    static_assert(std::is_nothrow_move_constructible<Awaitable>::value,
+                  "moving a not-yet-started whenAll cannot throw");
+    auto first = co2::whenAll(value(1), text("a"), unique(3));
+    auto second = std::move(first);
+    auto third = std::move(second);
+    auto results = *co2::syncWait(std::move(third));
+    CHECK(std::get<0>(results) == 1);
+    CHECK(std::get<1>(results) == "a");
+    CHECK(std::get<2>(results) != nullptr && *std::get<2>(results) == 3);
+}
+
 } // namespace
 
 int main() {
@@ -523,5 +538,6 @@ int main() {
     nestedWhenAllOverManyChildrenOnAPool();
     whenAllWorksInsideASpawnedTask();
     repeatedWhenAllDoesNotLeakOrCorrupt();
+    tupleWhenAllMovedBeforeStartCollectsEveryResult();
     return 0;
 }

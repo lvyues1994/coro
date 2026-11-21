@@ -167,7 +167,10 @@ template <class... T> struct WhenAllTuple {
 
     explicit WhenAllTuple(Task<T>... tasks_) : tasks{std::move(tasks_)...} {}
 
-    WhenAllTuple(WhenAllTuple&&) = default;
+    // 只在启动前移动（见 WhenAllState）：children 此时从未写过，不复制它——默认的移动
+    // 构造会逐成员复制不确定值（C++14 [dcl.init]/12），也是白做的拷贝。启动时整体赋值。
+    WhenAllTuple(WhenAllTuple&& other) noexcept
+        : tasks{std::move(other.tasks)}, state{std::move(other.state)} {}
     WhenAllTuple(WhenAllTuple const&) = delete;
     WhenAllTuple& operator=(WhenAllTuple const&) = delete;
     WhenAllTuple& operator=(WhenAllTuple&&) = delete;
