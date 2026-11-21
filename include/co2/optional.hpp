@@ -91,13 +91,18 @@ template <class T> struct optional {
         bool, Relocatable::value && std::is_same<typename std::decay<U>::type, T>::value>;
 
   public:
-    optional(CopySource const& other) {
+    // 下面三个构造函数都先委托给 optional()，再在函数体里构造元素（codex5#2）：元素构造
+    // 好之后，同一完整表达式里的临时对象（隐式转换出的实参，或 T 的复制 / 移动构造函数的
+    // 默认实参）仍可能析构抛出。委托的构造函数已经完成，本对象就算构造好了，异常退出时
+    // 析构函数照常运行、销毁元素；不委托时构造函数异常退出，析构函数不运行，元素漏了。
+    optional(CopySource const& other) : optional() {
         if (other.engaged) construct(other.get());
     }
 
     // 与 std 一致：被移动的一方仍然有值（一个被移走的 T）。
     optional(optional&& other) noexcept(
-        std::is_nothrow_constructible<T, MoveSource>::value) {
+        std::is_nothrow_constructible<T, MoveSource>::value)
+        : optional() {
         if (other.engaged) construct(static_cast<MoveSource>(other.get()));
     }
 
@@ -106,7 +111,7 @@ template <class T> struct optional {
                   std::is_constructible<T, U&&>::value &&
                   not std::is_same<typename std::decay<U>::type, optional>::value &&
                   not std::is_same<typename std::decay<U>::type, nullopt_t>::value>::type>
-    optional(U&& value) {
+    optional(U&& value) : optional() {
         construct(std::forward<U>(value));
     }
 

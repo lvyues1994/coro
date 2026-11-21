@@ -415,6 +415,81 @@ void aThrowingConversionTemporaryLeavesTheValueOwned() {
 #endif
 }
 
+// ---- codex5：元素构造好之后，同一完整表达式里的临时对象析构抛出 ----
+//
+// 除了隐式转换出的实参（上面的 Ticket），T 的复制 / 移动构造函数的默认实参也是这样的
+// 临时对象：Tracked 的复制 / 移动构造带一个析构可能抛出的 Extra。容器必须照常销毁已经
+// 构造好的元素：live 回到 0。没有异常时无从抛出，整组不参加。
+
+#if CO2_HAS_EXCEPTIONS
+
+namespace default_argument {
+
+int live = 0;
+bool extraThrows = false;
+
+struct Extra {
+    Extra() noexcept {}
+    Extra(Extra const&) noexcept = default;
+    Extra& operator=(Extra const&) = delete;
+    ~Extra() noexcept(false) {
+        if (extraThrows) {
+            extraThrows = false;
+            throw 43;
+        }
+    }
+};
+
+struct Tracked {
+    Tracked() noexcept { ++live; }
+    Tracked(Tracked const&, Extra = Extra{}) noexcept { ++live; }
+    Tracked(Tracked&&, Extra = Extra{}) noexcept { ++live; }
+    Tracked& operator=(Tracked const&) = delete;
+    ~Tracked() { --live; }
+};
+
+// 运行 action，它抛出的 int 在这里接住；返回接住的值（没有抛出时为 0）。
+template <class Action> int thrownBy(Action action) {
+    try {
+        action();
+    } catch (int const value) {
+        return value;
+    }
+    return 0;
+}
+
+} // namespace default_argument
+
+#endif
+
+void aThrowingTemporaryAfterConstructionLeavesNothingBehind() {
+#if CO2_HAS_EXCEPTIONS
+    using namespace default_argument;
+
+    // codex5#2：optional 的转换、复制、移动构造。
+    conversion_temporary::liveTargets = 0;
+    CHECK(thrownBy([] {
+              conversion_temporary::ticketThrows = true;
+              co2::optional<conversion_temporary::Target> const target{
+                  conversion_temporary::Source{}};
+          }) == 42);
+    CHECK(conversion_temporary::liveTargets == 0);
+    live = 0;
+    {
+        co2::optional<Tracked> source{Tracked{}};
+        CHECK(thrownBy([&] {
+                  extraThrows = true;
+                  co2::optional<Tracked> const copy{source};
+              }) == 43);
+        CHECK(thrownBy([&] {
+                  extraThrows = true;
+                  co2::optional<Tracked> const moved{std::move(source)};
+              }) == 43);
+    }
+    CHECK(live == 0);
+#endif
+}
+
 // ---- 历轮：Result 的错误码枚举构造（第一轮 P1、codex2#4、codex3#8、codex4#1） ----
 //
 // 枚举一律构造出"错误"：T 是算术类型时不经整型转换变成值（第一轮 P1）；类内只声明、
@@ -645,6 +720,7 @@ int main() {
     asResultIgnoresSameNameFunctionsOfTheAwaiter();
     libraryCallsIgnoreSameNameFunctionsOfUserTypes();
     aThrowingConversionTemporaryLeavesTheValueOwned();
+    aThrowingTemporaryAfterConstructionLeavesNothingBehind();
     errorEnumsAlwaysMakeErrors();
     optionalAssignmentsKeepTheirGuarantees();
 #if CO2_HAS_EXCEPTIONS
