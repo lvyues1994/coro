@@ -19,8 +19,8 @@
 //   - 赋值不走 T 的赋值运算符：已有值时先构造新值、再销毁旧值并把新值放进来（移动
 //     不抛就移动，否则复制不抛就复制；两者都可能抛时只有基本保证），因此
 //     opt = *opt 这类自别名赋值、root = *root->next 这类"来源归自己所有"的赋值都是
-//     安全的；T 不能移动构造时退回"先销毁再构造"，这时不支持这两种别名。构造抛出时
-//     optional 可能变空。
+//     安全的；T 既不能移动也不能复制构造时退回"先销毁再构造"，这时不支持这两种别名
+//     （只删除了移动构造的 T 用复制，仍然安全）。构造抛出时 optional 可能变空。
 //   - 复制构造与复制赋值只在 T 可复制构造时存在，类型特征如实反映 T。
 //   - opt = {} 与 std 一样清空（T 是否可复制、是否为标量、是否删除了移动构造都一样）。
 //     T 删除了移动构造但可复制时，optional 的移动构造 / 移动赋值退回复制，与 std 相同。
@@ -74,6 +74,13 @@ template <class T> struct optional {
     using MoveSource = typename std::conditional<std::is_move_constructible<T>::value,
                                                  T&&, T const&>::type;
 
+    // 能否先在别处构造好替换对象、再把它放进存储（assignOver 的别名安全路径）：移动或
+    // 复制构造有一个可用即可（codex3#9；之前只看移动，删除了移动构造的 T 落到先销毁再
+    // 构造的分支）。
+    using Relocatable =
+        std::integral_constant<bool, std::is_move_constructible<T>::value ||
+                                         std::is_copy_constructible<T>::value>;
+
   public:
     optional(CopySource const& other) {
         if (other.engaged) construct(other.get());
@@ -109,7 +116,7 @@ template <class T> struct optional {
         } else if (not engaged) {
             construct(other.get());
         } else {
-            assignOver(other.get(), std::is_move_constructible<T>{});
+            assignOver(other.get(), Relocatable{});
         }
         return *this;
     }
@@ -123,8 +130,7 @@ template <class T> struct optional {
         } else if (not engaged) {
             construct(static_cast<MoveSource>(other.get()));
         } else {
-            assignOver(static_cast<MoveSource>(other.get()),
-                       std::is_move_constructible<T>{});
+            assignOver(static_cast<MoveSource>(other.get()), Relocatable{});
         }
         return *this;
     }
@@ -144,7 +150,7 @@ template <class T> struct optional {
             construct(std::forward<U>(value));
             return *this;
         }
-        assignOver(std::forward<U>(value), std::is_move_constructible<T>{});
+        assignOver(std::forward<U>(value), Relocatable{});
         return *this;
     }
 
@@ -206,8 +212,8 @@ template <class T> struct optional {
              not std::is_move_constructible<T>::value),
         T const&, T&&>::type;
 
-    // T 不能移动（std::atomic、带互斥量的类型）：只能先销毁再构造，不支持 value 引用
-    // *this 内部。这类类型本来也拿不出"自身的一部分"去构造另一个自己。
+    // T 既不能移动也不能复制（std::atomic、带互斥量的类型）：只能先销毁再构造，不支持
+    // value 引用 *this 内部。这类类型本来也拿不出"自身的一部分"去构造另一个自己。
     template <class U> void assignOver(U&& value, std::false_type) {
         reset();
         construct(std::forward<U>(value));

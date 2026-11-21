@@ -750,6 +750,61 @@ void assignmentFromAnOptionalOwnedByTheTarget() {
     }
 }
 
+// 同上，但 T 删除了移动构造、只能复制（codex3#9）：替换对象用复制构造出来再放进存储，
+// 不能退回先 reset 再构造。
+struct CopyOnlyNode {
+    CopyOnlyNode(std::string n, std::shared_ptr<co2::optional<CopyOnlyNode>> p)
+        : name{std::move(n)}, next{std::move(p)} {}
+    CopyOnlyNode(CopyOnlyNode const&) = default;
+    CopyOnlyNode(CopyOnlyNode&&) = delete;
+    CopyOnlyNode& operator=(CopyOnlyNode const&) = default;
+    CopyOnlyNode& operator=(CopyOnlyNode&&) = delete;
+    std::string name;
+    std::shared_ptr<co2::optional<CopyOnlyNode>> next;
+};
+
+using CopyOnlySlot = co2::optional<CopyOnlyNode>;
+
+alignas(CopyOnlySlot) unsigned char copyOnlySourceBytes[sizeof(CopyOnlySlot)];
+
+void destroyCopyOnlySource(CopyOnlySlot* destroyed) {
+    destroyed->~CopyOnlySlot();
+    unsigned char volatile* const bytes = copyOnlySourceBytes;
+    for (std::size_t i = 0; i != sizeof(CopyOnlySlot); ++i)
+        bytes[i] = 0;
+}
+
+std::shared_ptr<CopyOnlySlot> makeCopyOnlySource(std::string name) {
+    auto* const slot = ::new (static_cast<void*>(copyOnlySourceBytes)) CopyOnlySlot;
+    slot->emplace(std::move(name), nullptr);
+    return std::shared_ptr<CopyOnlySlot>{slot, destroyCopyOnlySource};
+}
+
+void assignmentOfACopyOnlyValueFromAnOptionalOwnedByTheTarget() {
+    {
+        CopyOnlySlot root;
+        root.emplace("root", makeCopyOnlySource("child"));
+        root = *root->next; // 复制赋值
+        CHECK(root.has_value());
+        CHECK(root->name == "child");
+        CHECK(root->next == nullptr);
+    }
+    {
+        CopyOnlySlot root;
+        root.emplace("root", makeCopyOnlySource("child"));
+        root = std::move(*root->next); // 移动赋值，退回复制
+        CHECK(root.has_value());
+        CHECK(root->name == "child");
+    }
+    {
+        CopyOnlySlot root;
+        root.emplace("root", makeCopyOnlySource("child"));
+        root = **root->next; // 值赋值
+        CHECK(root.has_value());
+        CHECK(root->name == "child");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -783,5 +838,6 @@ int main() {
     bracesClearAnOptional();
     anOptionalOfACopyOnlyTypeMovesByCopying();
     assignmentFromAnOptionalOwnedByTheTarget();
+    assignmentOfACopyOnlyValueFromAnOptionalOwnedByTheTarget();
     return 0;
 }
