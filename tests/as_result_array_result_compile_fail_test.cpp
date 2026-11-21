@@ -28,12 +28,24 @@ struct ArrayAwaiter {
 #endif
 };
 
+#ifdef CO2_EXPECT_COMPILE_FAILURE
+// 丢弃结果（codex3#5）：接收槽的类型不能参与。原来写成
+// CO2_AWAIT_SET(result, …) 且 result 是 optional<Result<std::array<int, 3>>>，没有这层
+// 保护时实际结果是 Result<int const*>，光是赋值类型不匹配就编不过，测试照样"通过"。
+// 现在只有 asResult 自己的 static_assert 能让这里编不过。
+auto readsTheArray() CO2_BEG(co2::Task<int>, ()) {
+    CO2_AWAIT(co2::asResult(ArrayAwaiter{}));
+    CO2_RETURN(0);
+}
+CO2_END
+#else
 auto readsTheArray()
     CO2_BEG(co2::Task<int>, (), co2::optional<co2::Result<std::array<int, 3>>> result;) {
     CO2_AWAIT_SET(result, co2::asResult(ArrayAwaiter{}));
     CO2_RETURN(result->value()[0]);
 }
 CO2_END
+#endif
 
 } // namespace
 
