@@ -120,12 +120,14 @@ CO2_END
 
 template <class R, class Awaitable>
 Task<R> wrapAwaitable(Awaitable&& awaitable, std::false_type) {
-    return awaitableToTask<R, Awaitable>(std::forward<Awaitable>(awaitable));
+    return ::co2::detail::awaitableToTask<R, Awaitable>(
+        std::forward<Awaitable>(awaitable));
 }
 
 template <class R, class Awaitable>
 Task<void> wrapAwaitable(Awaitable&& awaitable, std::true_type) {
-    return awaitableToVoidTask<Awaitable>(std::forward<Awaitable>(awaitable));
+    return ::co2::detail::awaitableToVoidTask<Awaitable>(
+        std::forward<Awaitable>(awaitable));
 }
 
 } // namespace detail
@@ -136,9 +138,10 @@ template <class Awaitable, class = typename std::enable_if<not detail::IsTask<
 detail::RootResult<detail::AwaitResultOf<Awaitable>> syncWait(Awaitable&& awaitable,
                                                               stop_token token = {}) {
     using Awaited = detail::AwaitResultOf<Awaitable>;
-    return syncWait(detail::wrapAwaitable<Awaited>(std::forward<Awaitable>(awaitable),
-                                                   std::is_void<Awaited>{}),
-                    std::move(token));
+    return ::co2::syncWait(
+        detail::wrapAwaitable<Awaited>(std::forward<Awaitable>(awaitable),
+                                       std::is_void<Awaited>{}),
+        std::move(token));
 }
 
 } // namespace co2

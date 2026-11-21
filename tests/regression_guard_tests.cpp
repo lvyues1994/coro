@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <tuple>
 #include <type_traits>
 
 #include "co2/as_result.hpp"
@@ -14,7 +15,64 @@
 #include "co2/config.hpp"
 #include "co2/coroutine.hpp"
 #include "co2/dsl.hpp"
+#include "co2/optional.hpp"
+#include "co2/stop_token.hpp"
 #include "co2/sync_wait.hpp"
+#include "co2/task.hpp"
+#include "co2/when_all.hpp"
+
+// 劫持用的同名函数放在具名命名空间里（外部链接）：放进匿名命名空间，没被选中的那些会
+// 报"未使用"。说明见下文 libraryCallsIgnoreSameNameFunctionsOfUserTypes。
+namespace hijack {
+
+int calls = 0;
+
+struct Value {
+    int number;
+};
+
+// 与 co2::detail::launderPointer 一样是模板：库若不限定地调用，帧、槽、结果存储里存着
+// 本命名空间的类型时两者一样匹配，调用有歧义，编不过。
+template <class T> T* launderPointer(T* const pointer) noexcept {
+    ++calls;
+    return pointer;
+}
+
+co2::optional<Value> syncWait(co2::Task<Value>, co2::stop_token = {}) {
+    ++calls;
+    return co2::nullopt;
+}
+
+std::tuple<Value> takeAsTuple(co2::Task<Value>&) {
+    ++calls;
+    return std::tuple<Value>{Value{-1}};
+}
+
+using ValueHandle = co2::coroutine_handle<co2::detail::TaskPromise<Value>>;
+
+co2::stop_token stopTokenOf(ValueHandle) noexcept {
+    ++calls;
+    return co2::stop_token{};
+}
+
+struct Ready {
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    Value await_resume() const noexcept { return Value{5}; }
+};
+
+auto leaf(int const number) CO2_BEG(co2::Task<Value>, (number)) {
+    CO2_RETURN(Value{number});
+}
+CO2_END
+
+auto both() CO2_BEG(co2::Task<Value>, (), std::tuple<Value, Value> got;) {
+    CO2_AWAIT_SET(got, co2::whenAll(leaf(1), leaf(2)));
+    CO2_RETURN(Value{std::get<0>(got).number * 10 + std::get<1>(got).number});
+}
+CO2_END
+
+} // namespace hijack
 
 namespace {
 
@@ -194,11 +252,28 @@ void asResultIgnoresSameNameFunctionsOfTheAwaiter() {
     CHECK(wrapped.has_value() and wrapped->hasValue() and wrapped->value() == 7);
 }
 
+// ---- codex4 全库扫描：库内调用一律不经参数依赖查找 ----
+//
+// 实参的类型带着使用者的类型（Task<Value>、Value*、TaskPromise<Value> 的句柄）时，参数
+// 依赖查找会把 Value 所在命名空间也算进来。这里放几个与库内辅助函数同名、参数完全匹配
+// 的非模板函数，它们比库里的函数模板更匹配；库若不限定地调用，就会选中它们。
+
+
+void libraryCallsIgnoreSameNameFunctionsOfUserTypes() {
+    hijack::calls = 0;
+    auto const ready = co2::syncWait(hijack::Ready{});
+    CHECK(ready.has_value() and ready->number == 5);
+    auto const combined = co2::syncWait(hijack::both());
+    CHECK(combined.has_value() and combined->number == 12);
+    CHECK(hijack::calls == 0);
+}
+
 } // namespace
 
 int main() {
     aThrowingLaunchTemporaryStillDestroysTheInnerAwaiter();
     implicitSuspendTemporariesLiveUntilTheFirstAwaitReady();
     asResultIgnoresSameNameFunctionsOfTheAwaiter();
+    libraryCallsIgnoreSameNameFunctionsOfUserTypes();
     std::cout << "regression guard tests passed\n";
 }

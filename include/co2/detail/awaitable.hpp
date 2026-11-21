@@ -160,13 +160,15 @@ Awaitable&& awaitTransform(Promise&, Awaitable&& awaitable, long) {
 // yield/initial/final 隐式产生的 awaitable 不经过它，见 [expr.await]/3.2。
 template <class Promise, class Awaitable>
 auto transformAwaitable(Promise& promise, Awaitable&& awaitable)
-    -> decltype(awaitTransform(promise, std::forward<Awaitable>(awaitable), 0)) {
-    return awaitTransform(promise, std::forward<Awaitable>(awaitable), 0);
+    -> decltype(::co2::detail::awaitTransform(promise, std::forward<Awaitable>(awaitable),
+                                              0)) {
+    return ::co2::detail::awaitTransform(promise, std::forward<Awaitable>(awaitable), 0);
 }
 
 template <class Promise, class Awaitable>
 using TransformedAwaitable =
-    decltype(transformAwaitable(std::declval<Promise&>(), std::declval<Awaitable>()));
+    decltype(::co2::detail::transformAwaitable(std::declval<Promise&>(),
+                                               std::declval<Awaitable>()));
 
 // `co_await e` 最终使用的 awaiter 类型。
 template <class Promise, class Awaitable>

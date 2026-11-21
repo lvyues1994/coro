@@ -29,8 +29,12 @@ template <class T> struct Uninitialized {
         return *::new (static_cast<void*>(bytes)) T(std::forward<Args>(args)...);
     }
 
-    T& get() noexcept { return *launderPointer(reinterpret_cast<T*>(bytes)); }
-    T const& get() const noexcept { return *launderPointer(reinterpret_cast<T const*>(bytes)); }
+    T& get() noexcept {
+        return *::co2::detail::launderPointer(reinterpret_cast<T*>(bytes));
+    }
+    T const& get() const noexcept {
+        return *::co2::detail::launderPointer(reinterpret_cast<T const*>(bytes));
+    }
 
     void destroy() noexcept { get().~T(); }
 

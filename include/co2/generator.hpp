@@ -429,7 +429,7 @@ template <class Ref, class V>
 template <class Range>
 Generator<Ref, V> GeneratorPromise<Ref, V>::toGenerator(Range&& range,
                                                         std::false_type) {
-    return rangeGenerator<Ref, V, Range>(std::forward<Range>(range));
+    return ::co2::detail::rangeGenerator<Ref, V, Range>(std::forward<Range>(range));
 }
 
 } // namespace detail

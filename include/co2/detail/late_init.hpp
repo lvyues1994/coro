@@ -36,13 +36,13 @@ template <class T> struct LateInit {
 
     T& get() noexcept {
         CO2_CONTRACT_CHECK(engaged);
-        return *launderPointer(reinterpret_cast<T*>(bytes));
+        return *::co2::detail::launderPointer(reinterpret_cast<T*>(bytes));
     }
 
     void reset() noexcept {
         if (not engaged) return;
         engaged = false;
-        launderPointer(reinterpret_cast<T*>(bytes))->~T();
+        ::co2::detail::launderPointer(reinterpret_cast<T*>(bytes))->~T();
     }
 
   private:

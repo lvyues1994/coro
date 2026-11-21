@@ -94,7 +94,7 @@ template <class T> struct HeapObject {
 
     static void destroyImpl(T* const object, std::true_type) noexcept {
         object->~T();
-        ::operator delete(overAlignedBlockOf(object));
+        ::operator delete(::co2::detail::overAlignedBlockOf(object));
     }
 };
 

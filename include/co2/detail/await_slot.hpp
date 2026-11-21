@@ -116,12 +116,12 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
 
     template <class T>
     static void destroyImpl(void* const slot, std::true_type) noexcept {
-        launderPointer(static_cast<T*>(slot))->~T();
+        ::co2::detail::launderPointer(static_cast<T*>(slot))->~T();
     }
 
     template <class T>
     static void destroyImpl(void* const slot, std::false_type) noexcept {
-        HeapObject<T>::destroy(*launderPointer(static_cast<T**>(slot)));
+        HeapObject<T>::destroy(*::co2::detail::launderPointer(static_cast<T**>(slot)));
     }
 
     template <class T, class Value> T& emplaceImpl(Value&& value, std::true_type) {
@@ -139,19 +139,19 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
     }
 
     template <class T> T* pointer(std::true_type) noexcept {
-        return launderPointer(reinterpret_cast<T*>(storage));
+        return ::co2::detail::launderPointer(reinterpret_cast<T*>(storage));
     }
 
     template <class T> T* pointer(std::false_type) noexcept {
-        return *launderPointer(reinterpret_cast<T**>(storage));
+        return *::co2::detail::launderPointer(reinterpret_cast<T**>(storage));
     }
 
     template <class T> T const* pointer(std::true_type) const noexcept {
-        return launderPointer(reinterpret_cast<T const*>(storage));
+        return ::co2::detail::launderPointer(reinterpret_cast<T const*>(storage));
     }
 
     template <class T> T const* pointer(std::false_type) const noexcept {
-        return *launderPointer(reinterpret_cast<T* const*>(storage));
+        return *::co2::detail::launderPointer(reinterpret_cast<T* const*>(storage));
     }
 
     alignas(std::max_align_t) unsigned char storage[Capacity];

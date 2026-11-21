@@ -250,7 +250,7 @@ template <class T> struct TaskAwaiter {
         auto& promise = handle.promise();
         CO2_CONTRACT_CHECK(not promise.started);
         promise.continuation = awaiting;
-        inheritStopToken(promise.stopToken, awaiting);
+        ::co2::detail::inheritStopToken(promise.stopToken, awaiting);
         promise.started = true;
         return handle;
     }

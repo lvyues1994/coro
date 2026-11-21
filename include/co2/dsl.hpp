@@ -20,7 +20,7 @@
     using CO2_DETAIL_PP_CAT(_co2_capture_type_, name) = decltype(name);
 #define CO2_DETAIL_CAPTURE_MEMBER(name)                                                \
     CO2_DETAIL_PP_CAT(_co2_capture_type_, name) name;
-#define CO2_DETAIL_CAPTURE_FORWARD(name) std::forward<decltype(name)>(name),
+#define CO2_DETAIL_CAPTURE_FORWARD(name) ::std::forward<decltype(name)>(name),
 #define CO2_DETAIL_CAPTURE_LVALUE(name) this->name,
 // Body 通过引用访问帧里的参数副本；引用类型的参数按引用折叠仍是同一个引用。
 #define CO2_DETAIL_CAPTURE_REF(name) CO2_DETAIL_PP_CAT(_co2_capture_type_, name) & name;

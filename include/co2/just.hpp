@@ -69,7 +69,7 @@ struct StopIfRequested {
 
     template <class Promise>
     bool await_suspend(coroutine_handle<Promise> const awaiting) noexcept {
-        requested = stopRequestedOf(awaiting);
+        requested = ::co2::detail::stopRequestedOf(awaiting);
         return false;
     }
 

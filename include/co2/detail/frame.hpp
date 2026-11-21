@@ -116,9 +116,11 @@ template <class Promise, class Params, class Body> struct FrameCore {
         return prefix.promise.get();
     }
     Params& params() noexcept {
-        return *launderPointer(reinterpret_cast<Params*>(paramsStorage));
+        return *::co2::detail::launderPointer(reinterpret_cast<Params*>(paramsStorage));
     }
-    Body& body() noexcept { return *launderPointer(reinterpret_cast<Body*>(bodyStorage)); }
+    Body& body() noexcept {
+        return *::co2::detail::launderPointer(reinterpret_cast<Body*>(bodyStorage));
+    }
 
     coroutine_handle<Promise> handle() noexcept {
         return coroutine_handle<Promise>::from_address(&prefix.header);
@@ -126,9 +128,10 @@ template <class Promise, class Params, class Body> struct FrameCore {
 
     template <class Awaitable>
     auto transform(Awaitable&& awaitable)
-        -> decltype(transformAwaitable(std::declval<Promise&>(),
-                                       std::forward<Awaitable>(awaitable))) {
-        return transformAwaitable(promise(), std::forward<Awaitable>(awaitable));
+        -> decltype(::co2::detail::transformAwaitable(
+            std::declval<Promise&>(), std::forward<Awaitable>(awaitable))) {
+        return ::co2::detail::transformAwaitable(promise(),
+                                                 std::forward<Awaitable>(awaitable));
     }
 
     template <class Awaiter, class Value> Awaiter& emplaceAwaiter(Value&& value) {
@@ -202,7 +205,7 @@ template <class Promise, class Params, class Body> struct FrameCore {
             return nullptr;
         }
         markDone();
-        auto const outcome = suspendWith(*awaiter, handle());
+        auto const outcome = ::co2::detail::suspendWith(*awaiter, handle());
         if (not outcome.suspended) {
             markRunning();
             awaiter->await_resume();
@@ -322,7 +325,7 @@ Promise* constructPromiseAt(void* const at, std::false_type, Params&...) {
 template <class Promise, class Tuple, std::size_t... Index>
 Promise* constructPromiseFromTuple(void* const at, Tuple& params,
                                    std::index_sequence<Index...>) {
-    return constructPromiseAt<Promise>(
+    return ::co2::detail::constructPromiseAt<Promise>(
         at, std::is_constructible<Promise, decltype(std::get<Index>(params))...>{},
         std::get<Index>(params)...);
 }
@@ -331,7 +334,7 @@ Promise* constructPromiseFromTuple(void* const at, Tuple& params,
 template <class Promise, class... Args>
 Promise* constructPromise(void* const at, Args&&... args) {
     auto params = std::forward_as_tuple(args...);
-    return constructPromiseFromTuple<Promise>(
+    return ::co2::detail::constructPromiseFromTuple<Promise>(
         at, params, std::make_index_sequence<sizeof...(Args) - 1U>{});
 }
 
@@ -421,7 +424,7 @@ template <class Frame, class Promise, class FrameAllocator> struct FrameMemory {
     }
 
     static void* allocateBlock(FrameAllocator&, std::true_type) {
-        return promiseAllocate<Promise>(blockSize(), 0);
+        return ::co2::detail::promiseAllocate<Promise>(blockSize(), 0);
     }
 
     static void* allocateBlock(FrameAllocator& allocator, std::false_type) {
@@ -450,12 +453,12 @@ template <class Frame, class Promise, class FrameAllocator> struct FrameMemory {
     static void* blockOf(Frame* const frame, std::false_type) noexcept { return frame; }
 
     static void* blockOf(Frame* const frame, std::true_type) noexcept {
-        return overAlignedBlockOf(frame);
+        return ::co2::detail::overAlignedBlockOf(frame);
     }
 
     static void deallocateBlock(void* const block, FrameAllocator&,
                                 std::true_type) noexcept {
-        promiseDeallocate<Promise>(block, blockSize(), Rank<2>{});
+        ::co2::detail::promiseDeallocate<Promise>(block, blockSize(), Rank<2>{});
     }
 
     static void deallocateBlock(void* const block, FrameAllocator& allocator,
@@ -491,7 +494,8 @@ struct FrameLayout {
 
     // 取走副本并结束它在帧里的生命周期。
     FrameAllocator takeAllocator() noexcept {
-        auto& stored = *launderPointer(reinterpret_cast<FrameAllocator*>(allocatorStorage));
+        auto& stored = *::co2::detail::launderPointer(
+            reinterpret_cast<FrameAllocator*>(allocatorStorage));
         auto taken = FrameAllocator{std::move(stored)};
         stored.~FrameAllocator();
         return taken;
@@ -572,8 +576,8 @@ struct CoroutineFrame
         makeParams(static_cast<void*>(frame->core.paramsStorage));
         rollback.paramsBuilt = true;
         auto& params = frame->core.params();
-        promise =
-            constructPromiseFor<Promise>(params, frame->core.prefix.promise.address(), 0);
+        promise = ::co2::detail::constructPromiseFor<Promise>(
+            params, frame->core.prefix.promise.address(), 0);
         rollback.promiseBuilt = true;
         ::new (static_cast<void*>(frame->core.bodyStorage)) Body(params);
         rollback.frame = nullptr;
@@ -687,7 +691,7 @@ Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise&
             .resume(); // 不挂起：直接进入 case 0（await_resume 之后是用户代码）
         return Return(std::move(returned));
     }
-    auto const outcome = suspendWith(*initial, core.handle());
+    auto const outcome = ::co2::detail::suspendWith(*initial, core.handle());
     guard.header = nullptr;
     if (not outcome.suspended) {
         core.handle().resume();
@@ -706,7 +710,7 @@ template <class Return, class Promise, class Params, class Body, class Allocator
 Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
                           Promise* const promise, std::true_type) {
     if (frame == nullptr) return Promise::get_return_object_on_allocation_failure();
-    return runRamp<Return>(*frame, *promise);
+    return ::co2::detail::runRamp<Return>(*frame, *promise);
 }
 
 // 没有失败对象：标准假定分配函数以抛出报告失败，返回空是未定义行为。这里报告契约
@@ -718,7 +722,7 @@ Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* cons
     if (frame == nullptr)
         CO2_CONTRACT_FAIL("co2 coroutine frame allocation returned null, and the promise "
                           "has no get_return_object_on_allocation_failure()");
-    return runRamp<Return>(*frame, *promise);
+    return ::co2::detail::runRamp<Return>(*frame, *promise);
 }
 
 // `makeParams(void*)` 在帧内给定的地址上构造 Params（宏生成：把函数参数转发进去）。
@@ -728,7 +732,8 @@ Return startCoroutine(MakeParams&& makeParams, Allocator const& allocator) {
     using Frame = CoroutineFrame<Promise, Params, Body, Allocator>;
     Promise* promise = nullptr;
     auto* const frame = Frame::create(std::forward<MakeParams>(makeParams), allocator, promise);
-    return startCoroutineWith<Return>(frame, promise, typename Frame::HasFailureObject{});
+    return ::co2::detail::startCoroutineWith<Return>(frame, promise,
+                                                     typename Frame::HasFailureObject{});
 }
 
 } // namespace detail

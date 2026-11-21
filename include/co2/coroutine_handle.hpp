@@ -135,7 +135,9 @@ struct PromiseStorage {
 
 template <class Promise> struct PromiseStorage<Promise, false> {
     void* address() noexcept { return bytes; }
-    Promise& get() noexcept { return *launderPointer(reinterpret_cast<Promise*>(bytes)); }
+    Promise& get() noexcept {
+        return *::co2::detail::launderPointer(reinterpret_cast<Promise*>(bytes));
+    }
 
     alignas(Promise) unsigned char bytes[sizeof(Promise)];
 };

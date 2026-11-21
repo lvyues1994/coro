@@ -179,7 +179,7 @@ template <class... T> struct WhenAllTuple {
 
     template <class Parent>
     bool await_suspend(coroutine_handle<Parent> const awaiting) {
-        state.begin(awaiting, stopTokenOf(awaiting), count);
+        state.begin(awaiting, ::co2::detail::stopTokenOf(awaiting), count);
         startAll(std::index_sequence_for<T...>{});
         return not state.finishStart();
     }
@@ -211,9 +211,10 @@ template <class... T> struct WhenAllTuple {
 
     template <std::size_t... Index> void startAll(std::index_sequence<Index...>) {
         // 花括号初始化列表保证从左到右求值：child 按参数顺序启动。
-        int const ordered[] = {0, (startWhenAllChild(children[Index], state,
-                                                     std::get<Index>(tasks), Index),
-                                   0)...};
+        int const ordered[] = {
+            0, (::co2::detail::startWhenAllChild(children[Index], state,
+                                                 std::get<Index>(tasks), Index),
+                0)...};
         static_cast<void>(ordered);
     }
 
@@ -228,7 +229,7 @@ template <class... T> struct WhenAllTuple {
 
     template <std::size_t... Index>
     Result collect(std::false_type, std::index_sequence<Index...>) {
-        return std::tuple_cat(takeAsTuple(std::get<Index>(tasks))...);
+        return std::tuple_cat(::co2::detail::takeAsTuple(std::get<Index>(tasks))...);
     }
 
     template <std::size_t... Index>
@@ -261,9 +262,9 @@ template <class T> struct WhenAllRange {
 
     template <class Parent>
     bool await_suspend(coroutine_handle<Parent> const awaiting) {
-        state.begin(awaiting, stopTokenOf(awaiting), tasks.size());
+        state.begin(awaiting, ::co2::detail::stopTokenOf(awaiting), tasks.size());
         for (auto index = std::size_t{}; index != tasks.size(); ++index)
-            startWhenAllChild(children[index], state, tasks[index], index);
+            ::co2::detail::startWhenAllChild(children[index], state, tasks[index], index);
         return not state.finishStart();
     }
 
