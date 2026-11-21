@@ -22,8 +22,10 @@ target_compile_options(co2 INTERFACE $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>
 target_include_directories(
     co2
     INTERFACE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>)
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+# 安装后的包含目录由下面 install(TARGETS ... INCLUDES DESTINATION) 给出，随
+# CMAKE_INSTALL_INCLUDEDIR 变化；这里再写死 INSTALL_INTERFACE:include 会让导出的
+# target 在自定义 INCLUDEDIR 时指向不存在的 prefix/include。
 
 set(CO2_BUILD_TESTS_DEFAULT OFF)
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)

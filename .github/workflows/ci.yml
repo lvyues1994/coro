@@ -287,8 +287,13 @@ jobs:
           TSAN_OPTIONS: second_deadlock_stack=1
 
   install:
-    name: Install consumer
+    name: Install consumer (includedir ${{ matrix.includedir }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 自定义 CMAKE_INSTALL_INCLUDEDIR：导出的 target 必须指向实际安装的目录。
+        includedir: [include, custom/headers]
     steps:
       - uses: actions/checkout@v4
 
@@ -302,6 +307,7 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCO2_BUILD_TESTS=OFF \
+            -DCMAKE_INSTALL_INCLUDEDIR="${{ matrix.includedir }}" \
             -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/prefix"
           cmake --build build
           cmake --install build
