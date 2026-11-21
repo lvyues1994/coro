@@ -1,6 +1,8 @@
 #pragma once
 
 #include <exception>
+#include <memory>
+#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -8,6 +10,7 @@
 #include "co2/config.hpp"
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/awaitable.hpp"
+#include "co2/detail/exception_pointer_slot.hpp"
 #include "co2/error.hpp"
 #include "co2/result.hpp"
 
@@ -17,7 +20,10 @@
 //
 // 普通的 CO2_AWAIT 遇到错误或已停止会就此结束当前协程；套上 asResult 之后当前协程照常
 // 往下执行，自己检查 r.hasValue() / r.hasError() / r.isStopped()。被包住的操作抛出的
-// 异常也被接成错误。Result<T> 不能默认构造，而帧局部必须可以：用
+// 异常也被接成错误：从取得内层 awaiter（x 的 operator_co_await）、把它搬进帧，到
+// await_ready / await_suspend / await_resume，都算在内。不算在内的是求值 x 本身与
+// asResult(x) 把右值 x 搬进返回值，它们发生在 asResult 拿到控制之前或之中，照常向外
+// 抛出。Result<T> 不能默认构造，而帧局部必须可以：用
 // co2::optional<co2::Result<T>> 作为 CO2_AWAIT_SET 的目标。
 //
 // asResult(x) 要直接写在等待它的地方：它交出的 awaiter 取自一个右值。x 是右值时被搬进
@@ -63,19 +69,92 @@ template <> struct AsResultSuspend<void> {
 template <> struct AsResultSuspend<bool> : AsResultSuspend<void> {};
 #endif
 
+// 内层 awaiter 可能没能构造出来（取得它或搬动它时抛出），所以放在联合里，由 engaged
+// 记录是否活着。launchFailure 在禁用异常的构建里是同样大小的占位，两种构建布局相同
+// （与 Error、Generator 的 promise 一致）；engaged 在那里恒为 true。
+#if CO2_HAS_EXCEPTIONS
+using LaunchFailure = std::exception_ptr;
+#else
+using LaunchFailure = ExceptionPointerSlot;
+#endif
+
+// 内层平凡析构时（只在禁用异常的构建里成立：exception_ptr 不平凡）保持平凡析构，
+// 帧的 awaiter 槽因此不必登记析构函数。
+template <class Inner, bool = std::is_trivially_destructible<Inner>::value &&
+                              std::is_trivially_destructible<LaunchFailure>::value>
+struct AsResultStorage {
+    AsResultStorage() noexcept {}
+    AsResultStorage(AsResultStorage const&) = delete;
+    AsResultStorage& operator=(AsResultStorage const&) = delete;
+    ~AsResultStorage() {
+        if (engaged) inner.~Inner();
+    }
+
+    union {
+        Inner inner;
+    };
+    LaunchFailure launchFailure{};
+    bool engaged = false;
+};
+
+template <class Inner> struct AsResultStorage<Inner, true> {
+    AsResultStorage() noexcept {}
+    AsResultStorage(AsResultStorage const&) = delete;
+    AsResultStorage& operator=(AsResultStorage const&) = delete;
+
+    union {
+        Inner inner;
+    };
+    LaunchFailure launchFailure{};
+    bool engaged = false;
+};
+
+struct AsResultLaunch {};
+
 // 自己没有 await_completion()，所以从不向上传播。
-template <class Inner> struct AsResultAwaiter {
+template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
     using Awaited = decltype(std::declval<Inner&>().await_resume());
     using ResultType = typename AsResultType<Awaited>::type;
 
-    Inner inner;
+    // 取得内层 awaiter 也在捕获范围内（codex2#7）：x 的 operator_co_await 抛出时不构造
+    // 内层，记下异常，await_ready 直接返回 true，await_resume 交付为错误。
+    template <class Awaitable>
+    AsResultAwaiter(AsResultLaunch, Awaitable&& awaitable) noexcept {
+#if CO2_HAS_EXCEPTIONS
+        try {
+            constructInner(getAwaiter(std::forward<Awaitable>(awaitable)));
+        } catch (...) {
+            launchFailure = std::current_exception();
+        }
+#else
+        constructInner(getAwaiter(std::forward<Awaitable>(awaitable)));
+#endif
+    }
+
+    // 宏把 operator_co_await 返回的包装搬进帧的 awaiter 槽：内层的移动构造抛出也接成错误。
+    AsResultAwaiter(AsResultAwaiter&& other) noexcept {
+#if CO2_HAS_EXCEPTIONS
+        launchFailure = std::move(other.launchFailure);
+        if (not other.engaged) return;
+        try {
+            constructInner(std::move(other.inner));
+        } catch (...) {
+            launchFailure = std::current_exception();
+        }
+#else
+        constructInner(std::move(other.inner));
+#endif
+    }
+
+    AsResultAwaiter& operator=(AsResultAwaiter&&) = delete;
+
 #if CO2_HAS_EXCEPTIONS
     // 发起阶段（await_ready / await_suspend）抛出的异常。按标准它在 co_await 处抛进等待
     // 者，越过 asResult；头部注释承诺"被包住的操作抛出的异常也被接成错误"，所以这里接
-    // 住、不挂起，在 await_resume 里交付为错误。
-    std::exception_ptr launchFailure{};
-
+    // 住、不挂起，在 await_resume 里交付为错误。launchFailure 非空时内层可能没有构造，
+    // 此后不再碰它。
     bool await_ready() {
+        if (launchFailure) return true;
         try {
             return static_cast<bool>(inner.await_ready());
         } catch (...) {
@@ -131,6 +210,17 @@ template <class Inner> struct AsResultAwaiter {
     }
 
   private:
+    using AsResultStorage<Inner>::inner;
+    using AsResultStorage<Inner>::launchFailure;
+    using AsResultStorage<Inner>::engaged;
+
+    // 圆括号直接初始化：AwaiterRef 的构造函数是 explicit。
+    template <class Source> void constructInner(Source&& source) {
+        ::new (static_cast<void*>(std::addressof(inner)))
+            Inner(std::forward<Source>(source));
+        engaged = true;
+    }
+
 #if CO2_HAS_EXCEPTIONS
     template <class Promise>
     bool suspendInner(coroutine_handle<Promise> const awaiting, std::true_type) {
@@ -161,8 +251,7 @@ template <class Awaitable> struct AsResult {
 
     detail::AsResultAwaiter<detail::AwaiterOf<Awaitable>> operator_co_await() && {
         return detail::AsResultAwaiter<detail::AwaiterOf<Awaitable>>{
-            detail::AwaiterOf<Awaitable>{
-                detail::getAwaiter(std::forward<Awaitable>(awaitable))}};
+            detail::AsResultLaunch{}, std::forward<Awaitable>(awaitable)};
     }
 };
 

@@ -903,7 +903,89 @@ void asResultCatchesExceptionsThrownWhileStartingTheOperation() {
     auto const root = co2::syncWait(co2::asResult(ThrowsFromVoidAwaitSuspend{}));
     CHECK(root.has_value() && messageOf(*root) == "void-suspend");
 }
+
+// 取得内层 awaiter 也在捕获范围内（codex2#7）：operator_co_await 抛出、或它交出的
+// awaiter 搬进帧时移动构造抛出，都变成错误，而不是越过 asResult 抛进等待者。
+struct ThrowsWhileGettingTheAwaiter {
+    co2::suspend_never operator_co_await() && { throw std::runtime_error{"get-awaiter"}; }
+};
+
+struct MoveThrows {
+    MoveThrows() = default;
+    MoveThrows(MoveThrows&&) { throw std::runtime_error{"move-awaiter"}; }
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) noexcept {}
+    int await_resume() { return 1; }
+};
+
+struct HandsOutAnAwaiterWhoseMoveThrows {
+    MoveThrows operator_co_await() && { return MoveThrows{}; }
+};
+
+std::string messageOf(co2::Result<void> const& result) {
+    if (not result.hasError()) return "<no error>";
+    try {
+        std::rethrow_exception(result.error().exception());
+    } catch (std::runtime_error const& e) {
+        return e.what();
+    } catch (...) {
+        return "<unexpected exception>";
+    }
+}
+
+auto gettingTheAwaiterFails(std::vector<std::string>& messages)
+    CO2_BEG(co2::Task<>, (messages), co2::optional<co2::Result<void>> nothing;
+            co2::optional<co2::Result<int>> number;) {
+    CO2_AWAIT_SET(nothing, co2::asResult(ThrowsWhileGettingTheAwaiter{}));
+    messages.push_back(messageOf(*nothing));
+    CO2_AWAIT_SET(number, co2::asResult(HandsOutAnAwaiterWhoseMoveThrows{}));
+    messages.push_back(messageOf(*number));
+}
+CO2_END
+
+void asResultCatchesExceptionsThrownWhileGettingTheAwaiter() {
+    std::vector<std::string> messages;
+    co2::syncWait(gettingTheAwaiterFails(messages));
+    CHECK((messages == std::vector<std::string>{"get-awaiter", "move-awaiter"}));
+
+    auto const root = co2::syncWait(co2::asResult(ThrowsWhileGettingTheAwaiter{}));
+    CHECK(root.has_value() && messageOf(*root) == "get-awaiter");
+}
 #endif
+
+// asResult 的内层 awaiter 放在联合里由包装手工管理：每个构造出来的内层恰好析构一次，
+// 开不开异常都一样。
+int liveInnerAwaiters = 0;
+
+struct CountedAwaiter {
+    CountedAwaiter() noexcept { ++liveInnerAwaiters; }
+    CountedAwaiter(CountedAwaiter&&) noexcept { ++liveInnerAwaiters; }
+    CountedAwaiter& operator=(CountedAwaiter&&) = delete;
+    ~CountedAwaiter() { --liveInnerAwaiters; }
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(co2::coroutine_handle<>) noexcept { return false; }
+    int await_resume() { return 3; }
+};
+
+struct HandsOutACountedAwaiter {
+    CountedAwaiter operator_co_await() && { return CountedAwaiter{}; }
+};
+
+auto awaitsCountedAwaiters(int& sum)
+    CO2_BEG(co2::Task<>, (sum), co2::optional<co2::Result<int>> number;) {
+    CO2_AWAIT_SET(number, co2::asResult(CountedAwaiter{}));
+    sum += number->value();
+    CO2_AWAIT_SET(number, co2::asResult(HandsOutACountedAwaiter{}));
+    sum += number->value();
+}
+CO2_END
+
+void asResultDestroysEveryInnerAwaiterItBuilt() {
+    auto sum = 0;
+    co2::syncWait(awaitsCountedAwaiters(sum));
+    CHECK(sum == 6);
+    CHECK(liveInnerAwaiters == 0);
+}
 
 } // namespace
 
@@ -943,6 +1025,8 @@ int main() {
     syncWaitOfAsResultHandsTheOutcomeToOrdinaryCode();
 #if CO2_HAS_EXCEPTIONS
     asResultCatchesExceptionsThrownWhileStartingTheOperation();
+    asResultCatchesExceptionsThrownWhileGettingTheAwaiter();
 #endif
+    asResultDestroysEveryInnerAwaiterItBuilt();
     return 0;
 }
