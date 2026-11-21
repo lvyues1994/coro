@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <exception>
+#include <memory>
 #include <new>
 #include <system_error>
 #include <type_traits>
@@ -83,13 +84,13 @@ template <class T> struct Continuation {
         unsigned outcome = CallbackAwaitable<T>::HasValue;
 #if CO2_HAS_EXCEPTIONS
         try {
-            operation->storage.value.construct(std::forward<Args>(args)...);
+            operation->constructValue(std::forward<Args>(args)...);
         } catch (...) {
             operation->storeException(std::current_exception());
             outcome = CallbackAwaitable<T>::HasException;
         }
 #else
-        operation->storage.value.construct(std::forward<Args>(args)...);
+        operation->constructValue(std::forward<Args>(args)...);
 #endif
         operation->complete(outcome);
     }
@@ -224,6 +225,15 @@ template <class T> struct CallbackAwaitable {
         std::exception_ptr exception;
 #endif
     };
+
+    // 成功路径：Storage 的构造函数没有激活任何成员，先在 value 的位置默认初始化一个
+    // Uninitialized<T>（平凡默认构造，不清零、没有运行期代价）使它成为活动成员，再在
+    // 其中构造 T。直接对未激活的成员调用 construct() 是在生存期之外调用成员函数。
+    template <class... Args> void constructValue(Args&&... args) {
+        auto* const slot = ::new (static_cast<void*>(std::addressof(storage.value)))
+            detail::Uninitialized<T>;
+        slot->construct(std::forward<Args>(args)...);
+    }
 
     // 续体只能调用一次。
     void claim() noexcept {
