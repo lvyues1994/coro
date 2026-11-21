@@ -530,6 +530,40 @@ auto takesSource(conversion_temporary::Source source) CO2_BEG(FromTicket, (sourc
 }
 CO2_END
 
+// codex6#3：promise 只能默认构造（实参与它的构造函数对不上），默认构造函数的默认实参
+// 是 Ticket，它在 promise 构造好之后才析构并抛出。
+struct DefaultTicket {
+    struct promise_type {
+        promise_type(conversion_temporary::Ticket const& = conversion_temporary::Source{})
+            noexcept {
+            ++livePromises;
+        }
+        promise_type(promise_type const&) = delete;
+        promise_type& operator=(promise_type const&) = delete;
+        ~promise_type() { --livePromises; }
+        DefaultTicket get_return_object() noexcept { return {}; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto takesNothing() CO2_BEG(DefaultTicket, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+auto takesAnInt(int number) CO2_BEG(DefaultTicket, (number)) {
+    static_cast<void>(number);
+    CO2_RETURN();
+}
+CO2_END
+
+// 没有 _co2_construct_promise 的参数副本（手写的，不经宏）：constructPromiseFor 的另一个
+// 重载默认构造 promise。
+struct HandWrittenParams {};
+
 // MoveOnlyFunction（CallbackAwaitable 用它存 initiate）内联存放的闭包：不超过三个指针、
 // 移动不抛，复制构造带 Extra。（续体就地构造结果的那一处在 callback_tests：GCC 在
 // -fno-elide-constructors -O2 下对 CallbackAwaitable 的临时对象报 maybe-uninitialized
@@ -618,6 +652,27 @@ void aThrowingTemporaryAfterConstructionLeavesNothingBehind() {
     CHECK(thrownBy([] {
               conversion_temporary::ticketThrows = true;
               takesSource(conversion_temporary::Source{});
+          }) == 42);
+    CHECK(livePromises == 0);
+
+    // codex6#3：promise 的默认构造，三个入口。
+    CHECK(thrownBy([] {
+              conversion_temporary::ticketThrows = true;
+              takesNothing();
+          }) == 42);
+    CHECK(livePromises == 0);
+    CHECK(thrownBy([] {
+              conversion_temporary::ticketThrows = true;
+              takesAnInt(1);
+          }) == 42);
+    CHECK(livePromises == 0);
+    CHECK(thrownBy([] {
+              using Promise = DefaultTicket::promise_type;
+              alignas(Promise) unsigned char storage[sizeof(Promise)];
+              HandWrittenParams params;
+              conversion_temporary::ticketThrows = true;
+              static_cast<void>(co2::detail::constructPromiseFor<Promise>(
+                  params, static_cast<void*>(storage), 0));
           }) == 42);
     CHECK(livePromises == 0);
 

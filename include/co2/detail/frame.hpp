@@ -332,9 +332,11 @@ Promise* constructPromiseAt(void* const at, std::true_type, Params&... params) {
     return promise;
 }
 
+// 默认构造同样经过守卫（codex6#3）：默认构造函数的默认实参（promise_type(Ticket const&
+// = {})）也是在 promise 构造好之后才析构的临时对象。
 template <class Promise, class... Params>
 Promise* constructPromiseAt(void* const at, std::false_type, Params&...) {
-    return ::new (at) Promise();
+    return ::co2::detail::constructPromiseAt<Promise>(at, std::true_type{});
 }
 
 template <class Promise, class Tuple, std::size_t... Index>
@@ -363,7 +365,7 @@ auto constructPromiseFor(Params& params, void* const at, int)
 
 template <class Promise, class Params>
 Promise* constructPromiseFor(Params&, void* const at, long) {
-    return ::new (at) Promise();
+    return ::co2::detail::constructPromiseAt<Promise>(at, std::true_type{});
 }
 
 // ---- 参数副本的构造 ----
