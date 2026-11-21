@@ -654,6 +654,47 @@ void generatorDereferenceMayThrowWhenItCopies() {
 #endif
 }
 
+#if CO2_HAS_EXCEPTIONS
+// CO2_RETURN 写入返回值之后，栈局部的析构抛出（codex2#5）：Task 以错误结束，已经
+// 构造的返回值也要析构，不能被错误直接覆盖。
+int countedAlive = 0;
+
+struct Counted {
+    Counted() noexcept { ++countedAlive; }
+    Counted(Counted const&) noexcept { ++countedAlive; }
+    Counted(Counted&&) noexcept { ++countedAlive; }
+    Counted& operator=(Counted const&) = delete;
+    ~Counted() { --countedAlive; }
+};
+
+struct ThrowsWhenDestroyed {
+    ThrowsWhenDestroyed() = default;
+    ThrowsWhenDestroyed(ThrowsWhenDestroyed const&) = delete;
+    ThrowsWhenDestroyed& operator=(ThrowsWhenDestroyed const&) = delete;
+    ~ThrowsWhenDestroyed() noexcept(false) { throw ExpectedError{}; }
+};
+
+auto returnsThenALocalThrows() CO2_BEG(co2::Task<Counted>, ()) {
+    {
+        ThrowsWhenDestroyed const local{};
+        static_cast<void>(local);
+        CO2_RETURN(Counted{});
+    }
+}
+CO2_END
+
+void aReturnValueOverriddenByAnExceptionIsDestroyed() {
+    auto caught = false;
+    try {
+        co2::syncWait(returnsThenALocalThrows());
+    } catch (ExpectedError const&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(countedAlive == 0);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -680,5 +721,8 @@ int main() {
     spawnedTasksMaySpawnAndAwaitOnTheSamePool();
     asyncGeneratorMayBeMovedWhileNextIsSuspended();
     generatorDereferenceMayThrowWhenItCopies();
+#if CO2_HAS_EXCEPTIONS
+    aReturnValueOverriddenByAnExceptionIsDestroyed();
+#endif
     return 0;
 }

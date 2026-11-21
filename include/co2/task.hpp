@@ -210,7 +210,11 @@ template <class T> struct TaskPromise {
                           "outcome can be taken only once");
     }
 
+    // 返回值已经写入之后也可能失败：CO2_RETURN 先 return_value，再离开协程体作用域；
+    // 此时栈局部的 noexcept(false) 析构抛出，经 unhandled_exception 走到这里
+    // （codex2#5）。先销毁那个值再换成错误，否则它的析构永远不会执行。
     void fail(Error error) noexcept {
+        if (state == TaskState::value) destroyValue(std::is_void<T>{});
         ::new (static_cast<void*>(std::addressof(storage.error))) Error{std::move(error)};
         state = TaskState::error;
     }
