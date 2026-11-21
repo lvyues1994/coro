@@ -15,9 +15,14 @@ namespace detail {
 //
 // C++14 没有 requires；与 libstdc++ 的 _Enable_copy_move 基类相比，这个写法不需要把
 // 逻辑挪进存储基类，也不改变类的布局。
+//
+// CopyDisabled 没有默认构造函数，唯一的构造函数要一个私有类型的实参。只把默认构造
+// 函数设为私有不够：访问检查发生在重载决议之后，{} 仍能"转换"成 CopyDisabled，
+// opt = {} 就会在它与 operator=(optional&&) 之间二义（codex2#3）。
 struct CopyDisabled {
   private:
-    CopyDisabled(); // 只声明：不是聚合，{} 也构造不出来
+    struct Key {};
+    explicit CopyDisabled(Key) noexcept; // 只声明：不是聚合，{} 也转换不出来
 };
 
 template <class Self, bool Copyable>

@@ -20,6 +20,7 @@
 //     opt = *opt 这类自别名赋值是安全的；T 不能移动构造时退回"先销毁再构造"，这时不
 //     支持自别名。构造抛出时 optional 可能变空。
 //   - 复制构造与复制赋值只在 T 可复制构造时存在，类型特征如实反映 T。
+//   - opt = {} 与 std 一样清空（T 是否可复制、是否为标量都一样）。
 //   - 不是 constexpr，不保留 T 的平凡性；没有 in_place 构造、optional<U> 的转换构造、
 //     make_optional、hash 与 swap。
 
@@ -102,11 +103,16 @@ template <class T> struct optional {
         return *this;
     }
 
+    // T 是标量、U 就是 T 时退出（与 std::optional 相同）：opt = {} 要清空，而不是赋一个
+    // 值初始化的 T——{} 到 int 是恒等转换，会胜过 operator=(optional&&)。opt = 5 照常走
+    // 转换构造加移动赋值。
     template <class U = T,
               class = typename std::enable_if<
                   std::is_constructible<T, U&&>::value &&
                   not std::is_same<typename std::decay<U>::type, optional>::value &&
-                  not std::is_same<typename std::decay<U>::type, nullopt_t>::value>::type>
+                  not std::is_same<typename std::decay<U>::type, nullopt_t>::value &&
+                  not(std::is_scalar<T>::value &&
+                      std::is_same<typename std::decay<U>::type, T>::value)>::type>
     optional& operator=(U&& value) {
         if (not engaged) {
             construct(std::forward<U>(value));

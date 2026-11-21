@@ -579,6 +579,26 @@ void containersOfNonCopyableOptionalsAndResultsGrowByMoving() {
     CHECK(results.size() == 1U && results[0].value().value == 3);
 }
 
+// opt = {} 清空，与 std::optional 相同（codex2#3）：不可复制的 T 曾因 CopyDisabled 参与
+// 重载决议而二义；标量 T 曾选中赋值模板，得到一个值初始化的 T（cb51fc2 起）。
+template <class T> bool bracesClear(T value) {
+    co2::optional<T> engaged{std::move(value)};
+    engaged = {};
+    co2::optional<T> empty;
+    empty = {};
+    return not engaged.has_value() && not empty.has_value();
+}
+
+void bracesClearAnOptional() {
+    CHECK(bracesClear(std::unique_ptr<int>{new int{5}}));
+    CHECK(bracesClear(MoveMayThrow{6}));
+    CHECK(bracesClear(7));
+    CHECK(bracesClear(std::string{"eight"}));
+    co2::optional<int> assigned;
+    assigned = 9; // 标量的值赋值照常可用
+    CHECK(assigned.has_value() && *assigned == 9);
+}
+
 } // namespace
 
 int main() {
@@ -607,5 +627,6 @@ int main() {
     unitIsAnEmptyValue();
     resultsAndOptionalsIgnoreAnOverloadedAddressOf();
     containersOfNonCopyableOptionalsAndResultsGrowByMoving();
+    bracesClearAnOptional();
     return 0;
 }
