@@ -22,7 +22,8 @@
 //     安全的；T 不能移动构造时退回"先销毁再构造"，这时不支持这两种别名。构造抛出时
 //     optional 可能变空。
 //   - 复制构造与复制赋值只在 T 可复制构造时存在，类型特征如实反映 T。
-//   - opt = {} 与 std 一样清空（T 是否可复制、是否为标量都一样）。
+//   - opt = {} 与 std 一样清空（T 是否可复制、是否为标量、是否删除了移动构造都一样）。
+//     T 删除了移动构造但可复制时，optional 的移动构造 / 移动赋值退回复制，与 std 相同。
 //   - 不是 constexpr，不保留 T 的平凡性；没有 in_place 构造、optional<U> 的转换构造、
 //     make_optional、hash 与 swap。
 
@@ -66,14 +67,22 @@ template <class T> struct optional {
     // T 不可复制时下面两个不是复制构造 / 复制赋值，optional 也就不可复制（见 CopyFrom）。
     using CopySource = detail::CopyFrom<optional, std::is_copy_constructible<T>::value>;
 
+    // 移动构造 / 移动赋值从来源取值的方式：T 能移动就移动；T 删除了移动构造但可复制时
+    // 退回复制（codex3#7）。std::optional 在这种 T 上让移动操作退出重载决议、右值落到
+    // 复制操作上，效果相同；C++14 不能让非模板的特殊成员退出重载决议，所以在函数体里
+    // 选。
+    using MoveSource = typename std::conditional<std::is_move_constructible<T>::value,
+                                                 T&&, T const&>::type;
+
   public:
     optional(CopySource const& other) {
         if (other.engaged) construct(other.get());
     }
 
     // 与 std 一致：被移动的一方仍然有值（一个被移走的 T）。
-    optional(optional&& other) noexcept(std::is_nothrow_move_constructible<T>::value) {
-        if (other.engaged) construct(std::move(other.get()));
+    optional(optional&& other) noexcept(
+        std::is_nothrow_constructible<T, MoveSource>::value) {
+        if (other.engaged) construct(static_cast<MoveSource>(other.get()));
     }
 
     template <class U = T,
@@ -106,14 +115,16 @@ template <class T> struct optional {
     }
 
     optional&
-    operator=(optional&& other) noexcept(std::is_nothrow_move_constructible<T>::value) {
+    operator=(optional&& other) noexcept(
+        std::is_nothrow_constructible<T, MoveSource>::value) {
         if (this == &other) return *this;
         if (not other.engaged) {
             reset();
         } else if (not engaged) {
-            construct(std::move(other.get()));
+            construct(static_cast<MoveSource>(other.get()));
         } else {
-            assignOver(std::move(other.get()), std::is_move_constructible<T>{});
+            assignOver(static_cast<MoveSource>(other.get()),
+                       std::is_move_constructible<T>{});
         }
         return *this;
     }

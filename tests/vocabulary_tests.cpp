@@ -665,6 +665,43 @@ void bracesClearAnOptional() {
     CHECK(assigned.has_value() && *assigned == 9);
 }
 
+// 删除了移动构造、但可复制的 T：optional 的移动构造 / 移动赋值退回复制，opt = {} 照常
+// 清空（codex3#7，与 std::optional 一致）。
+struct CopyOnly {
+    explicit CopyOnly(int v) : value{v} {}
+    CopyOnly(CopyOnly const&) = default;
+    CopyOnly(CopyOnly&&) = delete;
+    CopyOnly& operator=(CopyOnly const&) = default;
+    CopyOnly& operator=(CopyOnly&&) = delete;
+    int value;
+};
+
+static_assert(std::is_move_constructible<co2::optional<CopyOnly>>::value &&
+                  std::is_move_assignable<co2::optional<CopyOnly>>::value,
+              "a copy-only value still lets the optional be moved, by copying");
+
+void anOptionalOfACopyOnlyTypeMovesByCopying() {
+    co2::optional<CopyOnly> source;
+    source.emplace(6);
+    co2::optional<CopyOnly> moved{std::move(source)};
+    CHECK(moved.has_value() && moved->value == 6);
+    CHECK(source.has_value() && source->value == 6); // 退回复制，来源不变
+
+    co2::optional<CopyOnly> target;
+    target = std::move(moved); // 目标为空
+    CHECK(target.has_value() && target->value == 6);
+    co2::optional<CopyOnly> other;
+    other.emplace(7);
+    target = std::move(other); // 目标有值
+    CHECK(target.has_value() && target->value == 7);
+
+    target = {};
+    CHECK(not target.has_value());
+    co2::optional<CopyOnly> empty;
+    empty = {};
+    CHECK(not empty.has_value());
+}
+
 // root = *root->next：来源 optional 归目标的值所有，销毁目标的旧值会连带销毁来源
 // （codex2#6）。来源放在固定缓冲区里，被销毁时把字节清零：修复前的赋值先 reset，
 // 再读到"已销毁、engaged 为 0"的来源，确定地得到空，不依赖 ASan 才能发现。
@@ -744,6 +781,7 @@ int main() {
     resultsAndOptionalsIgnoreAnOverloadedAddressOf();
     containersOfNonCopyableOptionalsAndResultsGrowByMoving();
     bracesClearAnOptional();
+    anOptionalOfACopyOnlyTypeMovesByCopying();
     assignmentFromAnOptionalOwnedByTheTarget();
     return 0;
 }
