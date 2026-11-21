@@ -1,4 +1,5 @@
-// 回归护栏：历轮复审（codex 与人工）找到过的问题，各留一个最小场景钉住。
+// 回归护栏：历轮复审（codex 与人工）找到过的问题，各留一个最小场景钉住。各条的完整测试
+// 仍在各自的测试文件里；这里只放最小的复现，好让下面两种特别的编译方式也跑到它们。
 //
 // 这份源文件编成三个可执行文件（见 CMakeLists.txt）：照常编译一份；GCC / Clang 下另以
 // -fno-elide-constructors 编一份，C++14 允许不省略复制，临时对象的生存期问题只在这时
@@ -7,6 +8,9 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <string>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 
@@ -16,11 +20,25 @@
 #include "co2/coroutine.hpp"
 #include "co2/detail/result_storage.hpp"
 #include "co2/dsl.hpp"
+#include "co2/error.hpp"
 #include "co2/optional.hpp"
+#include "co2/result.hpp"
 #include "co2/stop_token.hpp"
 #include "co2/sync_wait.hpp"
 #include "co2/task.hpp"
 #include "co2/when_all.hpp"
+
+// 非作用域的错误码枚举（std::errc 之前的老式写法），给 Result 的枚举构造用。
+namespace legacy_codes {
+enum Code { timed_out = 110 };
+inline std::error_code make_error_code(Code const code) noexcept {
+    return std::error_code{static_cast<int>(code), std::generic_category()};
+}
+} // namespace legacy_codes
+
+namespace std {
+template <> struct is_error_code_enum<legacy_codes::Code> : true_type {};
+} // namespace std
 
 // 劫持用的同名函数放在具名命名空间里（外部链接）：放进匿名命名空间，没被选中的那些会
 // 报"未使用"。说明见下文 libraryCallsIgnoreSameNameFunctionsOfUserTypes。
@@ -37,6 +55,17 @@ struct Value {
 template <class T> T* launderPointer(T* const pointer) noexcept {
     ++calls;
     return pointer;
+}
+
+// codex3#2：取 awaiter 的库内函数。与库里的模板一样匹配，不限定地调用就有歧义。
+template <class Awaitable> int getAwaiter(Awaitable&&) noexcept {
+    ++calls;
+    return 0;
+}
+
+template <class Awaitable, class Rank> int toAwaiter(Awaitable&&, Rank) noexcept {
+    ++calls;
+    return 0;
 }
 
 co2::optional<Value> syncWait(co2::Task<Value>, co2::stop_token = {}) {
@@ -352,6 +381,228 @@ void aThrowingConversionTemporaryLeavesTheValueOwned() {
 #endif
 }
 
+// ---- 历轮：Result 的错误码枚举构造（第一轮 P1、codex2#4、codex3#8、codex4#1） ----
+//
+// 枚举一律构造出"错误"：T 是算术类型时不经整型转换变成值（第一轮 P1）；类内只声明、
+// 不在类外定义的静态常量不被 odr-use（-O0 版在链接时把关）；非 const 位域能传
+// （codex4#1）；T 只能由另一种值类别的枚举隐式构造时照常是错误（codex3#8）。
+
+struct StatusConstants {
+    static constexpr co2::Errc fallback = co2::Errc::unhandled_exception;
+    static constexpr legacy_codes::Code legacyFallback = legacy_codes::timed_out;
+};
+
+struct PackedStatus {
+    legacy_codes::Code code : 8;
+};
+
+struct FromRvalueCode {
+    FromRvalueCode(co2::Errc&&) noexcept {} // 有意隐式
+};
+
+co2::Result<int> loadFallback() { return StatusConstants::fallback; }
+co2::Result<long> loadLegacyFallback() { return StatusConstants::legacyFallback; }
+
+void errorEnumsAlwaysMakeErrors() {
+    co2::Result<int> const legacy = legacy_codes::timed_out;
+    CHECK(legacy.hasError() and legacy.error().code() == legacy_codes::timed_out);
+    CHECK(loadFallback().hasError());
+    CHECK(loadLegacyFallback().hasError());
+
+    PackedStatus packed{legacy_codes::timed_out};
+    co2::Result<int> const fromBitField{packed.code};
+    CHECK(fromBitField.hasError());
+
+    auto lvalue = co2::Errc::unhandled_exception;
+    co2::Result<FromRvalueCode> const fromLvalue{lvalue};
+    CHECK(fromLvalue.hasError());
+}
+
+// ---- 历轮：optional 的赋值（codex2#3、codex2#6、codex3#1、codex3#9、codex4#2、codex4#4） ----
+
+int optionalCopies = 0;
+
+// 可由 int 直接构造，只能复制（删除了移动构造）。
+struct CopyOnlyNumber {
+    CopyOnlyNumber(int const number_) noexcept : number{number_} {} // 有意隐式
+    CopyOnlyNumber(CopyOnlyNumber const& other) noexcept : number{other.number} {
+        ++optionalCopies;
+    }
+    CopyOnlyNumber(CopyOnlyNumber&&) = delete;
+    CopyOnlyNumber& operator=(CopyOnlyNumber const&) = delete;
+    int number;
+};
+
+// root = **root->next：来源归目标的值所有，先销毁旧值就读到已经销毁的对象。
+struct Link {
+    int value;
+    std::shared_ptr<co2::optional<Link>> next;
+};
+
+void optionalAssignmentsKeepTheirGuarantees() {
+    // codex4#2：从别的类型赋值直接构造，不经替换对象，不复制。
+    co2::optional<CopyOnlyNumber> number{1};
+    optionalCopies = 0;
+    number = 42;
+    CHECK(number.has_value() and number->number == 42);
+    CHECK(optionalCopies == 0);
+
+    // codex3#1 / codex3#9：来源就是自己（只能复制的 T 也一样）。
+    number = *number;
+    CHECK(number.has_value() and number->number == 42);
+    co2::optional<std::string> text{std::string(40, 'x')};
+    text = *text;
+    CHECK(text.has_value() and *text == std::string(40, 'x'));
+
+    // codex2#6：来源归目标所有。
+    co2::optional<Link> root{
+        Link{1, std::make_shared<co2::optional<Link>>(Link{2, nullptr})}};
+    root = **root->next;
+    CHECK(root.has_value() and root->value == 2 and root->next == nullptr);
+
+    // codex2#3：opt = {} 清空（标量也一样）。
+    co2::optional<int> scalar{3};
+    scalar = {};
+    CHECK(not scalar.has_value());
+    number = {};
+    CHECK(not number.has_value());
+}
+
+#if CO2_HAS_EXCEPTIONS
+// codex4#4：自移动时移动构造先改动来源再抛出，optional 仍有值（值已改动，见注释）。
+struct ChangesThenThrows {
+    explicit ChangesThenThrows(int const value_) noexcept : value{value_} {}
+    ChangesThenThrows(ChangesThenThrows const&) = delete;
+    ChangesThenThrows(ChangesThenThrows&& other) : value{other.value} {
+        other.value = -1;
+        throw 42;
+    }
+    ChangesThenThrows& operator=(ChangesThenThrows const&) = delete;
+    int value;
+};
+
+void aThrowingSelfMoveKeepsTheOptionalEngaged() {
+    co2::optional<ChangesThenThrows> changing;
+    changing.emplace(3);
+    try {
+        changing = std::move(*changing);
+    } catch (int) {
+    }
+    CHECK(changing.has_value());
+}
+#endif
+
+// ---- 历轮：等待（codex2#1、codex2#5、codex3#3、codex#8 / codex2#7） ----
+
+// codex2#1：CO2_AWAIT 里的临时对象活到 await_ready 之后。awaiter 借用的就是
+// implicit_suspend 里那个守卫。
+auto awaitsABorrowingTemporary() CO2_BEG(co2::Task<int>, ()) {
+    CO2_AWAIT(implicit_suspend::Guarded{});
+    CO2_RETURN(1);
+}
+CO2_END
+
+int liveValues = 0;
+
+struct CountedValue {
+    explicit CountedValue(int const number_) noexcept : number{number_} { ++liveValues; }
+    CountedValue(CountedValue const& other) noexcept : number{other.number} {
+        ++liveValues;
+    }
+    CountedValue& operator=(CountedValue const&) = delete;
+    ~CountedValue() { --liveValues; }
+    int number;
+};
+
+auto returnsACountedValue(int const number) CO2_BEG(co2::Task<CountedValue>, (number)) {
+    CO2_RETURN(CountedValue{number});
+}
+CO2_END
+
+#if CO2_HAS_EXCEPTIONS
+// codex2#5：CO2_RETURN 写入返回值之后，栈局部的析构抛出：返回值要先销毁再换成错误。
+struct ThrowsOnDestruction {
+    ThrowsOnDestruction() noexcept = default;
+    ThrowsOnDestruction(ThrowsOnDestruction const&) = delete;
+    ThrowsOnDestruction& operator=(ThrowsOnDestruction const&) = delete;
+    ~ThrowsOnDestruction() noexcept(false) { throw 42; }
+};
+
+auto returnsThenALocalThrows() CO2_BEG(co2::Task<CountedValue>, ()) {
+    {
+        ThrowsOnDestruction const local{};
+        static_cast<void>(local);
+        CO2_RETURN(CountedValue{1});
+    }
+}
+CO2_END
+
+// codex#8 / codex2#7：发起阶段抛出的异常被 asResult 接成错误。
+struct ThrowsWhenAsked {
+    bool await_ready() const { throw 42; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return 0; }
+};
+#endif
+
+#if __cplusplus >= 201703L
+// codex3#3：删除了移动构造、只能复制的 awaiter 也能交给 asResult（C++17 起纯右值直接
+// 初始化内层，搬进帧时用复制）。
+struct CopyOnlyAwaiter {
+    CopyOnlyAwaiter() noexcept = default;
+    CopyOnlyAwaiter(CopyOnlyAwaiter const&) noexcept = default;
+    CopyOnlyAwaiter(CopyOnlyAwaiter&&) = delete;
+    CopyOnlyAwaiter& operator=(CopyOnlyAwaiter const&) = delete;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return 9; }
+};
+
+struct MakesACopyOnlyAwaiter {
+    CopyOnlyAwaiter operator_co_await() const noexcept { return {}; }
+};
+#endif
+
+void awaitsKeepTheirGuarantees() {
+    implicit_suspend::suspends = 0;
+    CHECK(*co2::syncWait(awaitsABorrowingTemporary()) == 1);
+    CHECK(implicit_suspend::suspends == 0);
+    CHECK(implicit_suspend::alive == 0);
+
+    // 值经过返回、存储、取出，不论省不省略复制，构造与析构都成对。
+    liveValues = 0;
+    {
+        auto const value = co2::syncWait(returnsACountedValue(5));
+        CHECK(value.has_value() and value->number == 5);
+    }
+    CHECK(liveValues == 0);
+    {
+        auto const wrapped = co2::syncWait(co2::asResult(returnsACountedValue(6)));
+        CHECK(wrapped.has_value() and wrapped->hasValue());
+        CHECK(wrapped->value().number == 6);
+    }
+    CHECK(liveValues == 0);
+
+#if CO2_HAS_EXCEPTIONS
+    auto failed = false;
+    try {
+        static_cast<void>(co2::syncWait(returnsThenALocalThrows()));
+    } catch (int) {
+        failed = true;
+    }
+    CHECK(failed);
+    CHECK(liveValues == 0);
+
+    auto const launch = co2::syncWait(co2::asResult(ThrowsWhenAsked{}));
+    CHECK(launch.has_value() and launch->hasError());
+#endif
+
+#if __cplusplus >= 201703L
+    auto const copyOnly = co2::syncWait(co2::asResult(MakesACopyOnlyAwaiter{}));
+    CHECK(copyOnly.has_value() and copyOnly->hasValue() and copyOnly->value() == 9);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -360,5 +611,11 @@ int main() {
     asResultIgnoresSameNameFunctionsOfTheAwaiter();
     libraryCallsIgnoreSameNameFunctionsOfUserTypes();
     aThrowingConversionTemporaryLeavesTheValueOwned();
+    errorEnumsAlwaysMakeErrors();
+    optionalAssignmentsKeepTheirGuarantees();
+#if CO2_HAS_EXCEPTIONS
+    aThrowingSelfMoveKeepsTheOptionalEngaged();
+#endif
+    awaitsKeepTheirGuarantees();
     std::cout << "regression guard tests passed\n";
 }
