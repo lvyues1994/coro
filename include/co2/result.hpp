@@ -35,14 +35,18 @@ template <class T> struct Result {
 
     using value_type = T;
 
-    // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。
+    // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。Result 自己的
+    // 委托与内部构造同样用圆括号（codex6#2）：T 是 std::initializer_list<E> 时
+    // Result(T) 就是 Result 的 initializer_list 构造函数，E 能由 Stopped / Error 构造
+    // （E = std::any，或带模板构造函数的类型）时 Result{Stopped{}} 选中它——委托给自己；
+    // Result{Error{code}} 把错误包成了值。
     //
     // 放进值的三个构造函数都先委托给"已停止"，再在函数体里构造值，state 与 placement new
     // 写在同一个完整表达式里（codex5#5）：T 的移动 / 复制构造函数若带默认实参，那个临时
     // 对象在值构造好之后才析构。它抛出时委托的构造函数已经完成，析构函数照常运行，state
     // 已是 value，值被销毁；不委托时构造函数异常退出，析构函数不运行，值漏了。
     Result(T value) noexcept(std::is_nothrow_move_constructible<T>::value)
-        : Result{Stopped{}} {
+        : Result(Stopped{}) {
         state = (static_cast<void>(::new (static_cast<void*>(
                      std::addressof(storage.value))) T(std::move(value))),
                  State::value);
@@ -75,7 +79,7 @@ template <class T> struct Result {
     // 调用，引用也就从不绑定。
     template <class Enum, class = typename std::enable_if<
                               std::is_error_code_enum<Enum>::value>::type>
-    Result(Enum const code) noexcept : Result{Error{code}} {}
+    Result(Enum const code) noexcept : Result(Error(code)) {}
 
     template <class E, class Enum = typename std::decay<E>::type,
               class = typename std::enable_if<
@@ -83,12 +87,12 @@ template <class T> struct Result {
                   std::is_convertible<E&&, T>::value>::type>
     Result(E&& code) = delete;
 
-    static Result stopped() noexcept { return Result{Stopped{}}; }
+    static Result stopped() noexcept { return Result(Stopped{}); }
 
     // T 不可复制时这不是复制构造函数，Result 也就不可复制（见 CopyFrom）；按值的赋值
     // 运算符随之只接受右值。
     Result(detail::CopyFrom<Result, std::is_copy_constructible<T>::value> const& other)
-        : Result{Stopped{}} {
+        : Result(Stopped{}) {
         if (other.state == State::value)
             state = (static_cast<void>(::new (static_cast<void*>(
                          std::addressof(storage.value))) T(other.storage.value)),
@@ -100,7 +104,7 @@ template <class T> struct Result {
     }
 
     Result(Result&& other) noexcept(std::is_nothrow_move_constructible<T>::value)
-        : Result{Stopped{}} {
+        : Result(Stopped{}) {
         if (other.state == State::value)
             state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
                          storage.value))) T(std::move(other.storage.value))),
@@ -194,9 +198,9 @@ template <> struct Result<void> {
 
     template <class Enum, class = typename std::enable_if<
                               std::is_error_code_enum<Enum>::value>::type>
-    Result(Enum const code) noexcept : Result{Error{code}} {}
+    Result(Enum const code) noexcept : Result(Error(code)) {}
 
-    static Result stopped() noexcept { return Result{Stopped{}}; }
+    static Result stopped() noexcept { return Result(Stopped{}); }
 
     Result(Result const& other) noexcept : state{other.state} {
         if (state == State::error)

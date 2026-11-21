@@ -428,7 +428,8 @@ struct TaskAccess {
         return task.handle.promise().completion();
     }
 
-    // 把结果整个取成值（只可一次）：三种结果都不抛。asResult(Task) 的根用它。
+    // 把结果整个取成值（只可一次）：三种结果都不抛。asResult(Task) 的根用它。Result<T>
+    // 用圆括号构造，理由见 result.hpp（codex6#2）。
     template <class T> static Result<T> takeOutcome(Task<T>& task) {
         CO2_CONTRACT_CHECK(task.handle && task.handle.done());
         auto& promise = task.handle.promise();
@@ -436,7 +437,7 @@ struct TaskAccess {
             promise.takeStopped();
             return Result<T>::stopped();
         }
-        if (promise.state == TaskState::error) return Result<T>{promise.takeError()};
+        if (promise.state == TaskState::error) return Result<T>(promise.takeError());
         return valueAsResult(task, std::is_void<T>{});
     }
 
@@ -476,12 +477,12 @@ struct TaskAccess {
     template <class T> static Result<T> valueAsResult(Task<T>& task, std::false_type) {
 #if CO2_HAS_EXCEPTIONS
         try {
-            return Result<T>{takeResult(task)};
+            return Result<T>(takeResult(task));
         } catch (...) {
-            return Result<T>{Error{std::current_exception()}};
+            return Result<T>(Error{std::current_exception()});
         }
 #else
-        return Result<T>{takeResult(task)};
+        return Result<T>(takeResult(task));
 #endif
     }
 

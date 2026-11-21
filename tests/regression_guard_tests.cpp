@@ -6,9 +6,16 @@
 // 暴露；再以 -O0 编一份，引用绑定到只声明不定义的静态常量这类 ODR 使用，开了优化会被
 // 内联掉，只有 -O0 才在链接时报出来。
 
+// codex6#2 的护栏把 std::initializer_list 放进 Result：GCC 在库里放置构造它的地方提醒
+// 底层数组不随之延长生存期。护栏只用"已停止"与"错误"两种状态，不碰值。
+#if defined(__GNUC__) && not defined(__clang__)
+#pragma GCC diagnostic ignored "-Winit-list-lifetime"
+#endif
+
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -30,6 +37,10 @@
 #include "co2/sync_wait.hpp"
 #include "co2/task.hpp"
 #include "co2/when_all.hpp"
+
+#if CO2_CPLUSPLUS >= 201703L
+#include <any>
+#endif
 
 // 非作用域的错误码枚举（std::errc 之前的老式写法），给 Result 的枚举构造用。
 namespace legacy_codes {
@@ -944,6 +955,68 @@ void macroNamesDoNotChangeTheMeaningOfUserNames() {
     CHECK(*co2::syncWait(member.readsBuilt(12)) == 42);
 }
 
+// ---- codex6#2：Result 的内部构造不选 initializer_list 构造函数 ----
+//
+// T 是 std::initializer_list<E>、E 能由任何类型构造（C++17 的 std::any，或下面带模板
+// 构造函数的 AcceptsAnything）时，Result(T) 是 Result 的 initializer_list 构造函数。
+// 内部的花括号构造曾选中它：Result{Stopped{}} 委托给自己（编不过或无穷递归），
+// Result{Error{code}} 与 asResult 里的 ResultType{Error{...}} 把错误包成了值。
+
+struct AcceptsAnything {
+    template <class U> AcceptsAnything(U const&) noexcept {}
+};
+
+
+template <class List> void checkResultOfAList() {
+    using R = co2::Result<List>;
+    CHECK(R::stopped().isStopped());
+    CHECK(R(legacy_codes::timed_out).hasError());
+    auto const failed = R(co2::Error{std::make_error_code(std::errc::io_error)});
+    CHECK(failed.hasError());
+    auto const copied = failed;
+    CHECK(copied.hasError());
+    auto moved = R::stopped();
+    auto const movedTo = std::move(moved);
+    CHECK(movedTo.isStopped());
+}
+
+#if CO2_HAS_EXCEPTIONS
+struct ThrowsAList {
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    std::initializer_list<AcceptsAnything> await_resume() const { throw 44; }
+};
+
+auto asResultOfAList(bool& isError) CO2_BEG(co2::Task<void>, (isError),
+    co2::Result<std::initializer_list<AcceptsAnything>> got{
+        co2::Result<std::initializer_list<AcceptsAnything>>::stopped()};) {
+    CO2_AWAIT_SET(got, co2::asResult(ThrowsAList{}));
+    isError = got.hasError();
+}
+CO2_END
+
+// asResult(Task) 的根取结果时同样构造 Result<T>（task.hpp）。
+auto failsWithAList() CO2_BEG(co2::Task<std::initializer_list<AcceptsAnything>>, ()) {
+    throw 45;
+    CO2_RETURN(std::initializer_list<AcceptsAnything>{});
+}
+CO2_END
+#endif
+
+void resultsOfAListStayWhatTheyAre() {
+    checkResultOfAList<std::initializer_list<AcceptsAnything>>();
+#if CO2_CPLUSPLUS >= 201703L
+    checkResultOfAList<std::initializer_list<std::any>>();
+#endif
+#if CO2_HAS_EXCEPTIONS
+    auto isError = false;
+    co2::syncWait(asResultOfAList(isError));
+    CHECK(isError);
+    auto const taskResult = co2::syncWait(co2::asResult(failsWithAList()));
+    CHECK(taskResult.has_value() and taskResult->hasError());
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -961,5 +1034,6 @@ int main() {
 #endif
     awaitsKeepTheirGuarantees();
     macroNamesDoNotChangeTheMeaningOfUserNames();
+    resultsOfAListStayWhatTheyAre();
     std::cout << "regression guard tests passed\n";
 }
