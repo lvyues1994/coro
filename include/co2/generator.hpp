@@ -151,6 +151,17 @@ template <class Ref, class V> struct GeneratorPromise {
         return store(static_cast<Stored const&>(value));
     }
 
+    // 同上，但 Stored 不可复制：没有办法让这个 const 右值活过挂起点（移不动、也复制不了），
+    // 若让它落到"记地址"的重载，消费者读到的是已析构的临时对象。禁止，编译期报错。
+    // （代价：yield std::move(帧局部的 const 对象) 原本安全，现在也被拒绝——改为 yield 左值。）
+    template <class U = yielded,
+              class = typename std::enable_if<
+                  std::is_lvalue_reference<U>::value &&
+                  std::is_const<typename std::remove_reference<U>::type>::value &&
+                  not std::is_constructible<Stored, Stored const&>::value>::type,
+              class = void>
+    void yield_value(Stored const&& value) = delete;
+
     // ---- yield elements_of(...)：嵌套生成器或任意范围 ----
 
     struct NestedAwaiter {
