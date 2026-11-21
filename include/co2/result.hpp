@@ -7,6 +7,7 @@
 
 #include "co2/config.hpp"
 #include "co2/contract.hpp"
+#include "co2/detail/copy_from.hpp"
 #include "co2/error.hpp"
 
 // co2::Result<T>：一个操作的三种结果之一——值、错误（co2::Error）、已停止。
@@ -63,7 +64,10 @@ template <class T> struct Result {
 
     static Result stopped() noexcept { return Result{Stopped{}}; }
 
-    Result(Result const& other) : state{other.state} {
+    // T 不可复制时这不是复制构造函数，Result 也就不可复制（见 CopyFrom）；按值的赋值
+    // 运算符随之只接受右值。
+    Result(detail::CopyFrom<Result, std::is_copy_constructible<T>::value> const& other)
+        : state{other.state} {
         if (state == State::value)
             ::new (static_cast<void*>(std::addressof(storage.value)))
                 T(other.storage.value);

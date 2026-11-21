@@ -7,6 +7,7 @@
 
 #include "co2/config.hpp"
 #include "co2/contract.hpp"
+#include "co2/detail/copy_from.hpp"
 
 // co2::optional<T>：std::optional 的 C++14 子集。根（syncWait、JoinHandle::join）用它
 // 表示"有值 / 已停止"。C++17 起也不换成 std::optional 的别名：头文件在各个标准下的定义
@@ -18,6 +19,7 @@
 //   - 赋值不走 T 的赋值运算符：已有值时先构造新值、再销毁旧值并把新值移进来，因此
 //     opt = *opt 这类自别名赋值是安全的；T 不能移动构造时退回"先销毁再构造"，这时不
 //     支持自别名。构造抛出时 optional 可能变空。
+//   - 复制构造与复制赋值只在 T 可复制构造时存在，类型特征如实反映 T。
 //   - 不是 constexpr，不保留 T 的平凡性；没有 in_place 构造、optional<U> 的转换构造、
 //     make_optional、hash 与 swap。
 
@@ -57,7 +59,12 @@ template <class T> struct optional {
     optional() noexcept {}
     optional(nullopt_t) noexcept {}
 
-    optional(optional const& other) {
+  private:
+    // T 不可复制时下面两个不是复制构造 / 复制赋值，optional 也就不可复制（见 CopyFrom）。
+    using CopySource = detail::CopyFrom<optional, std::is_copy_constructible<T>::value>;
+
+  public:
+    optional(CopySource const& other) {
         if (other.engaged) construct(other.get());
     }
 
@@ -80,7 +87,7 @@ template <class T> struct optional {
         return *this;
     }
 
-    optional& operator=(optional const& other) {
+    optional& operator=(CopySource const& other) {
         if (this == &other) return *this;
         reset();
         if (other.engaged) construct(other.get());

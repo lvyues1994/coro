@@ -12,6 +12,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "co2/completion.hpp"
 #include "co2/detail/result_storage.hpp"
@@ -522,6 +523,62 @@ void resultsAndOptionalsIgnoreAnOverloadedAddressOf() {
     CHECK(constOptional->value == 4);
 }
 
+// 复制特征如实反映 T（codex#15）：T 不可复制时 optional<T> / Result<T> 也不可复制。
+// vector 扩容按 move_if_noexcept 选择：移动可能抛出、又"看起来可复制"时会选中复制，
+// 实例化一个编不过的复制构造。
+struct MoveMayThrow {
+    explicit MoveMayThrow(int value_) noexcept : value{value_} {}
+    MoveMayThrow(MoveMayThrow const&) = delete;
+    MoveMayThrow& operator=(MoveMayThrow const&) = delete;
+    MoveMayThrow(MoveMayThrow&& other) noexcept(false) : value{other.value} {}
+    MoveMayThrow& operator=(MoveMayThrow&&) = delete;
+    ~MoveMayThrow() = default;
+
+    int value;
+};
+
+static_assert(not std::is_copy_constructible<co2::optional<MoveMayThrow>>::value,
+              "optional<T> is not copyable when T is not");
+static_assert(not std::is_copy_assignable<co2::optional<MoveMayThrow>>::value,
+              "optional<T> is not copy-assignable when T is not copyable");
+static_assert(std::is_move_constructible<co2::optional<MoveMayThrow>>::value,
+              "optional<T> is still movable");
+static_assert(not std::is_copy_constructible<co2::optional<std::unique_ptr<int>>>::value,
+              "optional<unique_ptr> is not copyable");
+static_assert(std::is_copy_constructible<co2::optional<std::string>>::value &&
+                  std::is_copy_assignable<co2::optional<std::string>>::value,
+              "optional<T> is copyable when T is");
+static_assert(not std::is_copy_constructible<co2::Result<MoveMayThrow>>::value,
+              "Result<T> is not copyable when T is not");
+static_assert(not std::is_copy_assignable<co2::Result<MoveMayThrow>>::value,
+              "Result<T> is not copy-assignable when T is not copyable");
+static_assert(std::is_move_constructible<co2::Result<MoveMayThrow>>::value &&
+                  std::is_move_assignable<co2::Result<MoveMayThrow>>::value,
+              "Result<T> is still movable");
+static_assert(not std::is_copy_constructible<co2::Result<std::unique_ptr<int>>>::value,
+              "Result<unique_ptr> is not copyable");
+static_assert(std::is_copy_constructible<co2::Result<std::string>>::value &&
+                  std::is_copy_assignable<co2::Result<std::string>>::value,
+              "Result<T> is copyable when T is");
+static_assert(std::is_copy_constructible<co2::Result<void>>::value,
+              "Result<void> is copyable");
+// 布局不因此改变。
+static_assert(sizeof(co2::optional<MoveMayThrow>) == 2 * sizeof(int),
+              "optional<T> is still a T plus a flag");
+
+void containersOfNonCopyableOptionalsAndResultsGrowByMoving() {
+    std::vector<co2::optional<MoveMayThrow>> optionals;
+    optionals.emplace_back(MoveMayThrow{1});
+    optionals.reserve(16); // 修复前：选中复制构造，编译失败
+    optionals.emplace_back(MoveMayThrow{2});
+    CHECK(optionals.size() == 2U && optionals[0]->value == 1 && optionals[1]->value == 2);
+
+    std::vector<co2::Result<MoveMayThrow>> results;
+    results.emplace_back(MoveMayThrow{3});
+    results.reserve(16);
+    CHECK(results.size() == 1U && results[0].value().value == 3);
+}
+
 } // namespace
 
 int main() {
@@ -549,5 +606,6 @@ int main() {
     anUnscopedErrorEnumStillMakesAnErrorForArithmeticValues();
     unitIsAnEmptyValue();
     resultsAndOptionalsIgnoreAnOverloadedAddressOf();
+    containersOfNonCopyableOptionalsAndResultsGrowByMoving();
     return 0;
 }
