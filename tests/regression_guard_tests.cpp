@@ -953,7 +953,7 @@ void awaitsKeepTheirGuarantees() {
 // 参数、帧局部与 awaitable 表达式里的类型取宏内部用的名字时，取到的必须是用户自己的
 // 那个：在帧里构造参数副本的 lambda 曾以 _co2_at / _co2_built 为形参，同名的函数参数
 // 被它遮蔽（读到构造标志 false、帧里的地址）；挂起点曾以 _co2_awaiter_type 为 awaiter
-// 类型的别名、以 _co2_next 为与 resume 目标同在一个块里的局部。其余宏名字与用户名字
+// 类型的别名、以 _co2_next / _co2_resumed 为 resume 目标看得见的局部。其余宏名字与用户名字
 // 冲突时是编译错误（见 dsl.hpp 开头）。
 
 struct ReadyValue {
@@ -997,6 +997,38 @@ auto awaitsWithAwaiterTypeName() CO2_BEG(co2::Task<int>, (), int got{};) {
 }
 CO2_END
 
+// 恢复点不给 awaiter 起名字：resume 目标取 _co2_resumed（帧局部或栈局部）时，赋值的
+// 就是用户的变量。awaiter 能由它自己的 await_resume() 结果赋值时，遮蔽曾是静默的：结果
+// 赋给了 awaiter 本身，用户的变量没变。
+struct AssignableFromItsResult {
+    int value;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    AssignableFromItsResult await_resume() const noexcept { return {value + 1}; }
+};
+
+auto resumesIntoResumed() CO2_BEG(co2::Task<int>, (), int _co2_resumed{};) {
+    CO2_AWAIT_SET(_co2_resumed, ReadyValue{8});
+    CO2_RETURN(_co2_resumed);
+}
+CO2_END
+
+auto resumesIntoAwaiter() CO2_BEG(co2::Task<int>, (), int _co2_awaiter{};) {
+    CO2_AWAIT_SET(_co2_awaiter, ReadyValue{9});
+    CO2_RETURN(_co2_awaiter);
+}
+CO2_END
+
+auto resumesIntoAStackResumed() CO2_BEG(co2::Task<int>, ()) {
+    {
+        AssignableFromItsResult _co2_resumed;
+        _co2_resumed.value = 0;
+        CO2_AWAIT_SET(_co2_resumed, AssignableFromItsResult{10});
+        CO2_RETURN(_co2_resumed.value);
+    }
+}
+CO2_END
+
 struct MacroNameMember {
     int offset = 30;
     auto readsBuilt(int _co2_built) const CO2_BEG_MEMBER(co2::Task<int>, (_co2_built)) {
@@ -1011,6 +1043,9 @@ void macroNamesDoNotChangeTheMeaningOfUserNames() {
     CHECK(*co2::syncWait(readsOtherNames(1, 2, 3)) == 123);
     CHECK(*co2::syncWait(resumesIntoNext()) == 5);
     CHECK(*co2::syncWait(awaitsWithAwaiterTypeName()) == 6);
+    CHECK(*co2::syncWait(resumesIntoResumed()) == 8);
+    CHECK(*co2::syncWait(resumesIntoAwaiter()) == 9);
+    CHECK(*co2::syncWait(resumesIntoAStackResumed()) == 11);
     MacroNameMember const member{};
     CHECK(*co2::syncWait(member.readsBuilt(12)) == 42);
 }
