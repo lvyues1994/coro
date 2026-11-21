@@ -132,10 +132,15 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
     }
 
     // 宏把 operator_co_await 返回的包装搬进帧的 awaiter 槽：内层的移动构造抛出也接成错误。
+    //
+    // 来源已经记着发起时的异常就不再搬内层（codex5#1）：C++14 不省略复制时，launchInner
+    // 里的临时对象可能在内层构造好之后析构抛出，来源于是同时持有异常和活着的内层。这时
+    // 再搬内层，它的移动构造一抛就覆盖了原来的异常；这次 await 反正以那个异常结束，内层
+    // 不会再被用到，留给来源的析构函数销毁。
     AsResultAwaiter(AsResultAwaiter&& other) noexcept {
 #if CO2_HAS_EXCEPTIONS
         launchFailure = std::move(other.launchFailure);
-        if (not other.engaged) return;
+        if (launchFailure or not other.engaged) return;
         try {
             constructInner(static_cast<InnerSource>(other.inner));
         } catch (...) {
@@ -239,7 +244,8 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
                                   Inner const&>::type;
 
     // 圆括号直接初始化：AwaiterRef 的构造函数是 explicit。
-    // 与 launchInner 同样写成一个完整表达式。这里的实参已是引用，没有临时对象，只为统一。
+    // 与 launchInner 同样写成一个完整表达式：实参已是引用，但 Inner 的移动 / 复制构造
+    // 函数若带默认实参，那个临时对象也在这里、在内层构造好之后析构。
     template <class Source> void constructInner(Source&& source) {
         engaged = (static_cast<void>(::new (static_cast<void*>(std::addressof(inner)))
                                          Inner(std::forward<Source>(source))),

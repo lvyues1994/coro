@@ -7,6 +7,7 @@
 // 内联掉，只有 -O0 才在链接时报出来。
 
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -126,17 +127,35 @@ namespace launch_temporary {
 int constructed = 0;
 int destroyed = 0;
 int throwingId = 0;
+#if CO2_HAS_EXCEPTIONS
+bool launchFailed = false;
+int movesAfterFailure = 0;
+#endif
 
+// 析构抛出 42 的是 launchInner 里的临时对象；之后再搬它（包装移入帧时）就抛 7
+// （codex5#1）：调用方必须收到 42，而不是被 7 覆盖。
 struct Awaiter {
     Awaiter() noexcept : id{++constructed} {}
-    Awaiter(Awaiter&&) noexcept : id{++constructed} {}
-    Awaiter(Awaiter const&) noexcept : id{++constructed} {}
+    Awaiter(Awaiter&&) noexcept(false) : id{copyId()} {}
+    Awaiter(Awaiter const&) noexcept(false) : id{copyId()} {}
     Awaiter& operator=(Awaiter const&) = delete;
     ~Awaiter() noexcept(false) {
         ++destroyed;
 #if CO2_HAS_EXCEPTIONS
-        if (id == throwingId) throw 42;
+        if (id == throwingId) {
+            launchFailed = true;
+            throw 42;
+        }
 #endif
+    }
+    static int copyId() {
+#if CO2_HAS_EXCEPTIONS
+        if (launchFailed) {
+            ++movesAfterFailure;
+            throw 7;
+        }
+#endif
+        return ++constructed;
     }
     bool await_ready() const noexcept { return true; }
     void await_suspend(co2::coroutine_handle<>) const noexcept {}
@@ -147,6 +166,18 @@ struct Awaiter {
 struct Producer {
     Awaiter operator_co_await() && { return Awaiter{}; }
 };
+
+#if CO2_HAS_EXCEPTIONS
+int thrownValue(co2::Error const& error) {
+    try {
+        std::rethrow_exception(error.exception());
+    } catch (int const value) {
+        return value;
+    } catch (...) {
+        return -1;
+    }
+}
+#endif
 
 } // namespace launch_temporary
 
@@ -171,8 +202,11 @@ void aThrowingLaunchTemporaryStillDestroysTheInnerAwaiter() {
     throwingId = 0;
     CHECK(result.has_value());
 #if CO2_HAS_EXCEPTIONS
+    launchFailed = false;
     if (resultId > 1) {
         CHECK(result->hasError());
+        CHECK(thrownValue(result->error()) == 42);
+        CHECK(movesAfterFailure == 0);
     } else {
         CHECK(result->hasValue() and result->value() == 7);
     }
