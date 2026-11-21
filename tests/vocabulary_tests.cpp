@@ -416,6 +416,41 @@ void anOptionalValueAssignmentHandlesSelfAliasing() {
     CHECK(pair->second == std::string(32U, 'x'));
 }
 
+// 复制 noexcept、移动可能抛出的 T（codex3#1）：两边都有值的复制赋值与值赋值先复制出
+// 替换对象，销毁旧值之后要用复制而不是会抛的移动把它放进来，否则抛出时目标变空。
+// 关异常的构建里移动不能真的抛，就数它被调用了几次。
+int throwingMoves = 0;
+
+struct CopyNoexceptMoveMayThrow {
+    explicit CopyNoexceptMoveMayThrow(int value_) noexcept : value{value_} {}
+    CopyNoexceptMoveMayThrow(CopyNoexceptMoveMayThrow const& other) noexcept
+        : value{other.value} {}
+    CopyNoexceptMoveMayThrow(CopyNoexceptMoveMayThrow&& other) noexcept(false)
+        : value{other.value} {
+        ++throwingMoves;
+#if CO2_HAS_EXCEPTIONS
+        throw std::runtime_error{"move"};
+#endif
+    }
+    CopyNoexceptMoveMayThrow& operator=(CopyNoexceptMoveMayThrow const&) = delete;
+
+    int value;
+};
+
+void assignmentDoesNotLoseTheTargetWhenOnlyTheMoveMayThrow() {
+    co2::optional<CopyNoexceptMoveMayThrow> target;
+    target.emplace(1);
+    co2::optional<CopyNoexceptMoveMayThrow> source;
+    source.emplace(10);
+    target = source; // 复制赋值
+    CHECK(target.has_value() && target->value == 10);
+
+    CopyNoexceptMoveMayThrow const value{20};
+    target = value; // 值赋值
+    CHECK(target.has_value() && target->value == 20);
+    CHECK(throwingMoves == 0);
+}
+
 // 不能移动的 T 仍然能从 U 赋值（退回"先销毁再构造"）。
 void anOptionalOfANonMovableTypeAcceptsValueAssignment() {
     static_assert(not std::is_move_constructible<std::atomic<int>>::value,
@@ -684,6 +719,7 @@ int main() {
     anEmptyOptionalHasNoValue();
     anOptionalValueAssignmentHandlesSelfAliasing();
     anOptionalOfANonMovableTypeAcceptsValueAssignment();
+    assignmentDoesNotLoseTheTargetWhenOnlyTheMoveMayThrow();
     aResultStorageAssignmentHandlesSelfAliasing();
     anOptionalConvertsFromAndComparesWithItsValue();
     anOptionalOwnsExactlyOneValue();

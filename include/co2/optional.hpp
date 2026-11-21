@@ -16,7 +16,8 @@
 // 与 std::optional 的差别：
 //   - 空的时候 value()、operator* 与 operator-> 是契约违规。std 里 value() 抛
 //     bad_optional_access、后两者是未定义行为；这里统一，开不开异常行为相同。
-//   - 赋值不走 T 的赋值运算符：已有值时先构造新值、再销毁旧值并把新值移进来，因此
+//   - 赋值不走 T 的赋值运算符：已有值时先构造新值、再销毁旧值并把新值放进来（移动
+//     不抛就移动，否则复制不抛就复制；两者都可能抛时只有基本保证），因此
 //     opt = *opt 这类自别名赋值、root = *root->next 这类"来源归自己所有"的赋值都是
 //     安全的；T 不能移动构造时退回"先销毁再构造"，这时不支持这两种别名。构造抛出时
 //     optional 可能变空。
@@ -173,13 +174,26 @@ template <class T> struct optional {
 
   private:
     // 已有值时的赋值。value 可能就是 *this 里的值或它的一部分（opt = *opt、
-    // opt = opt->member），先销毁再构造会读到已经销毁的对象：T 能移动构造时先在栈上
-    // 构造替换对象，再销毁旧值、把它移进来。构造替换对象抛出时旧值原样保留。
+    // opt = opt->member），也可能归 *this 的值所有（root = *root->next），先销毁再构造
+    // 会读到已经销毁的对象：先在栈上构造替换对象，再销毁旧值、把替换对象放进来。
+    // 构造替换对象抛出时旧值原样保留。
     template <class U> void assignOver(U&& value, std::true_type) {
         T replacement(std::forward<U>(value));
         reset();
-        construct(std::move(replacement));
+        construct(static_cast<CommitSource>(replacement));
     }
+
+    // 把替换对象放进存储的那一步发生在旧值销毁之后，它若抛出 optional 就空了，所以挑
+    // 不会抛的路（codex3#1）：移动不抛就移动；否则复制不抛就复制（复制 noexcept、移动
+    // 可能抛的 T 因此仍有强保证）；两者都可能抛时用移动（不可移动时用复制），只剩基本
+    // 保证——抛出后 optional 为空。要强保证就得在旧值还活着时构造好新值放在别处，
+    // 存储只有一份，做不到；std::optional 在这里改用 T 的赋值运算符，co2 有意不用
+    // （它不保证别名安全）。
+    using CommitSource = typename std::conditional<
+        not std::is_nothrow_move_constructible<T>::value &&
+            (std::is_nothrow_copy_constructible<T>::value ||
+             not std::is_move_constructible<T>::value),
+        T const&, T&&>::type;
 
     // T 不能移动（std::atomic、带互斥量的类型）：只能先销毁再构造，不支持 value 引用
     // *this 内部。这类类型本来也拿不出"自身的一部分"去构造另一个自己。
