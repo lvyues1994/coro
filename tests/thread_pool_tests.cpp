@@ -1,6 +1,14 @@
 // co2 v2 执行层：工作窃取线程池。
 
 #include <atomic>
+
+// 停止期间停车线程检查退出条件的次数（codex2#8）。必须在包含 thread_pool.hpp 之前
+// 定义钩子；见 workSubmittedByARunningWorkerDuringShutdownStillRuns。
+namespace testhook {
+std::atomic<unsigned> stopChecks{0U};
+} // namespace testhook
+#define CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK() ::testhook::stopChecks.fetch_add(1U)
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -485,13 +493,13 @@ struct Watchdog {
 auto shutdownChild() CO2_BEG(co2::Task<int>, ()) { CO2_RETURN(7); }
 CO2_END
 
-auto submitsAndBlocksDuringShutdown(co2::ThreadPool& pool,
-                                    std::atomic<bool>& destructorStarted,
-                                    std::atomic<int>& joined)
-    CO2_BEG(co2::Task<>, (pool, destructorStarted, joined)) {
-    while (not destructorStarted.load()) std::this_thread::yield();
-    // 给空闲的线程时间在停止请求下退出（修复前它此时已经走了）。
-    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+// 父任务一直等到另一个（空闲的）工作线程在停止请求下检查过退出条件，才提交子任务。
+// 只有停车的线程会调用钩子，而本线程正在运行父任务，所以钩子一响，另一个线程就已经
+// 看到了停止请求：修复前它此刻已经退出，子任务无人执行，看门狗报挂起；修复后它继续
+// 停车，被子任务叫醒。不靠睡眠，也不受抢占影响（codex2#8）。
+auto submitsAndBlocksDuringShutdown(co2::ThreadPool& pool, std::atomic<int>& joined)
+    CO2_BEG(co2::Task<>, (pool, joined)) {
+    while (testhook::stopChecks.load() == 0U) std::this_thread::yield();
     {
         auto handle = co2::spawn(pool, shutdownChild());
         auto result = handle.join(); // 阻塞本工作线程，等同池的子任务
@@ -503,17 +511,16 @@ CO2_END
 
 void workSubmittedByARunningWorkerDuringShutdownStillRuns() {
     Watchdog watchdog{10};
-    std::atomic<bool> destructorStarted{false};
     std::atomic<int> joined{0};
+    testhook::stopChecks.store(0U); // 前面测试的线程池停止时也调用过钩子
     {
         co2::ThreadPool pool{2U};
         {
             // 句柄立即丢弃：父任务在池里继续跑，析构负责等它。
-            auto handle = co2::spawn(pool, submitsAndBlocksDuringShutdown(
-                                               pool, destructorStarted, joined));
+            auto handle =
+                co2::spawn(pool, submitsAndBlocksDuringShutdown(pool, joined));
         }
-        destructorStarted.store(true);
-    } // ~ThreadPool
+    } // ~ThreadPool：发出停止请求，钩子从此才可能被调用
     CHECK(joined.load() == 1);
 }
 

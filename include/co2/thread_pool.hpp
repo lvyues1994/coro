@@ -13,6 +13,13 @@
 #include "co2/detail/ring_queue.hpp"
 #include "co2/scheduler.hpp"
 
+// 测试钩子（codex2#8）：线程池停止期间，停车的工作线程在 parkMutex 内检查退出条件的
+// 那一刻调用。默认为空；只有测试在包含本头文件之前定义它，用来确定性地等到"空闲线程
+// 已经看到停止请求"。不是公开接口。
+#ifndef CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK
+#define CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK() static_cast<void>(0)
+#endif
+
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #include <intrin.h>
 #endif
@@ -404,15 +411,14 @@ struct ThreadPool final : Scheduler {
         // 向本池提交新工作（甚至阻塞等它，例如工作线程上的 JoinHandle::join()），先走的
         // 线程会让那份工作无人执行、析构永远等下去。析构反正要 join 那个运行中的线程，
         // 让其余线程陪到它停车为止不会让析构更慢。最后一个停车的线程叫醒其余线程一起退出。
-        if (stopping.load(std::memory_order_relaxed) && everyoneElseSettled()) {
+        if (stoppedAndEveryoneElseSettled()) {
             counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
             ++exited;
             parkCv.notify_all();
             return false;
         }
         parkCv.wait(lock, [this] {
-            return pendingWakeups != 0U ||
-                   (stopping.load(std::memory_order_relaxed) && everyoneElseSettled());
+            return pendingWakeups != 0U || stoppedAndEveryoneElseSettled();
         });
         if (pendingWakeups != 0U) {
             // 叫醒本线程的一方已经替它在 searching 里记了一份。
@@ -422,6 +428,13 @@ struct ThreadPool final : Scheduler {
         worker.searchStart = 0U; // 睡过一觉：有新工作，从头快速扫描
         counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
         return true;
+    }
+
+    // parkMutex 内调用：正在停止，而且其余线程都已停车或退出——调用者可以退出了。
+    bool stoppedAndEveryoneElseSettled() noexcept {
+        if (not stopping.load(std::memory_order_relaxed)) return false;
+        CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK();
+        return everyoneElseSettled();
     }
 
     // parkMutex 内调用：除了调用者（已计入 idle）以外，每个线程不是停车就是已退出。
