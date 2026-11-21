@@ -600,6 +600,60 @@ void asyncGeneratorMayBeMovedWhileNextIsSuspended() {
     CHECK(moved.value() == 43);
 }
 
+// Generator 迭代器解引用的 noexcept（codex#13）：reference 是值类型时解引用要复制，复制
+// 可能抛出就不能是 noexcept（否则抛出直接 std::terminate）；reference 是引用时不复制。
+struct CopyMayThrow {
+    explicit CopyMayThrow(int value_) noexcept : value{value_} {}
+    CopyMayThrow(CopyMayThrow const& other) : value{other.value} {
+#if CO2_HAS_EXCEPTIONS
+        if (value == 2) throw ExpectedError{};
+#endif
+    }
+    CopyMayThrow(CopyMayThrow&& other) noexcept : value{other.value} {}
+    CopyMayThrow& operator=(CopyMayThrow const&) = delete;
+    CopyMayThrow& operator=(CopyMayThrow&&) = delete;
+    ~CopyMayThrow() = default;
+
+    int value;
+};
+
+template <class G> constexpr bool derefIsNoexcept() {
+    return noexcept(*std::declval<typename G::iterator const&>());
+}
+
+static_assert(not derefIsNoexcept<co2::Generator<CopyMayThrow, CopyMayThrow>>(),
+              "dereferencing copies a value whose copy may throw");
+static_assert(derefIsNoexcept<co2::Generator<int, int>>(), "copying an int cannot throw");
+static_assert(derefIsNoexcept<co2::Generator<CopyMayThrow>>(),
+              "an rvalue-reference reference is not a copy");
+static_assert(derefIsNoexcept<co2::Generator<CopyMayThrow const&>>(),
+              "an lvalue-reference reference is not a copy");
+
+auto copiesThatMayThrow() CO2_BEG((co2::Generator<CopyMayThrow, CopyMayThrow>), ()) {
+    CO2_YIELD(CopyMayThrow{1});
+    CO2_YIELD(CopyMayThrow{2});
+}
+CO2_END
+
+void generatorDereferenceMayThrowWhenItCopies() {
+    std::vector<int> seen;
+#if CO2_HAS_EXCEPTIONS
+    auto caught = false;
+    try {
+        for (auto const element : copiesThatMayThrow())
+            seen.push_back(element.value);
+    } catch (ExpectedError const&) {
+        caught = true; // 解引用的复制抛出，异常正常传出循环，而不是 std::terminate
+    }
+    CHECK(caught);
+    CHECK(seen == std::vector<int>{1});
+#else
+    for (auto const element : copiesThatMayThrow())
+        seen.push_back(element.value);
+    CHECK((seen == std::vector<int>{1, 2}));
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -625,5 +679,6 @@ int main() {
     manyExternalThreadsSubmitConcurrently();
     spawnedTasksMaySpawnAndAwaitOnTheSamePool();
     asyncGeneratorMayBeMovedWhileNextIsSuspended();
+    generatorDereferenceMayThrowWhenItCopies();
     return 0;
 }

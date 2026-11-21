@@ -279,7 +279,13 @@ template <class Ref, class V> struct Generator {
 
         iterator() noexcept = default;
 
-        reference operator*() const noexcept {
+        // reference 是值类型（Generator<T, T>）时解引用要复制，复制可能抛出就不是
+        // noexcept。std::generator 写的是 is_nothrow_copy_constructible_v<reference>，
+        // 对右值引用的 reference（默认的 Generator<T>）会得出 false；这里引用类型的
+        // reference 只是转换引用，不会抛出，保持 noexcept。
+        reference operator*() const
+            noexcept(std::is_reference<reference>::value ||
+                     std::is_nothrow_copy_constructible<reference>::value) {
             CO2_CONTRACT_CHECK(not atEnd());
             return static_cast<reference>(*root->current);
         }
