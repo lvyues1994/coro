@@ -16,11 +16,13 @@
 // 与 std::optional 的差别：
 //   - 空的时候 value()、operator* 与 operator-> 是契约违规。std 里 value() 抛
 //     bad_optional_access、后两者是未定义行为；这里统一，开不开异常行为相同。
-//   - 赋值不走 T 的赋值运算符：已有值时先构造新值、再销毁旧值并把新值放进来（移动
-//     不抛就移动，否则复制不抛就复制；两者都可能抛时只有基本保证），因此
-//     opt = *opt 这类自别名赋值、root = *root->next 这类"来源归自己所有"的赋值都是
-//     安全的；T 既不能移动也不能复制构造时退回"先销毁再构造"，这时不支持这两种别名
-//     （只删除了移动构造的 T 用复制，仍然安全）。构造抛出时 optional 可能变空。
+//   - 赋值不走 T 的赋值运算符。来源是 optional 或 T 本身时，已有值的赋值先构造新值、
+//     再销毁旧值并把新值放进来（移动不抛就移动，否则复制不抛就复制；两者都可能抛时
+//     只有基本保证），因此 opt = *opt 这类自别名赋值、root = *root->next 这类"来源归
+//     自己所有"的赋值都是安全的；T 既不能移动也不能复制构造时退回"先销毁再构造"，
+//     这时不支持这两种别名（只删除了移动构造的 T 用复制，仍然安全）。从别的类型赋值
+//     （opt = 42）先销毁再直接构造，value 不能引用 *this 内部。构造抛出时 optional 可能
+//     变空。
 //   - 复制构造与复制赋值只在 T 可复制构造时存在，类型特征如实反映 T。
 //   - opt = {} 与 std 一样清空（T 是否可复制、是否为标量、是否删除了移动构造都一样）。
 //     T 删除了移动构造但可复制时，optional 的移动构造 / 移动赋值退回复制，与 std 相同。
@@ -81,6 +83,11 @@ template <class T> struct optional {
         std::integral_constant<bool, std::is_move_constructible<T>::value ||
                                          std::is_copy_constructible<T>::value>;
 
+    // 从值赋值时是否先构造替换对象：只在值的类型就是 T 时（codex4#2，见 operator=(U&&)）。
+    template <class U>
+    using StagesValueOf = std::integral_constant<
+        bool, Relocatable::value && std::is_same<typename std::decay<U>::type, T>::value>;
+
   public:
     optional(CopySource const& other) {
         if (other.engaged) construct(other.get());
@@ -138,6 +145,12 @@ template <class T> struct optional {
     // T 是标量、U 就是 T 时退出（与 std::optional 相同）：opt = {} 要清空，而不是赋一个
     // 值初始化的 T——{} 到 int 是恒等转换，会胜过 operator=(optional&&)。opt = 5 照常走
     // 转换构造加移动赋值。
+    //
+    // 只有 U 就是 T 时才先构造替换对象（opt = *opt、root = **root->next 这类别名只可能
+    // 出现在同类型上）；U 是别的类型（opt = 42、opt = "text"）时与 cb51fc2 一样先销毁再
+    // 直接构造（codex4#2）：不多一次 T 的复制 / 移动，T(U) 不抛时赋值就不抛。代价是
+    // value 不能引用 *this 内部的其他类型的对象（opt = opt->name，name 不是 T）——
+    // 要先复制出来。
     template <class U = T,
               class = typename std::enable_if<
                   std::is_constructible<T, U&&>::value &&
@@ -150,7 +163,7 @@ template <class T> struct optional {
             construct(std::forward<U>(value));
             return *this;
         }
-        assignOver(std::forward<U>(value), Relocatable{});
+        assignOver(std::forward<U>(value), StagesValueOf<U>{});
         return *this;
     }
 

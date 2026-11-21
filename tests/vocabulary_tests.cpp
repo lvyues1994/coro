@@ -723,6 +723,66 @@ void bracesClearAnOptional() {
     CHECK(assigned.has_value() && *assigned == 9);
 }
 
+// 从别的类型的值赋值（codex4#2）：o = 42 先销毁再直接构造，不经过替换对象。T(int)
+// noexcept、T 的复制 / 移动会抛时，赋值不抛、得到 42。6bcacee 让删除了移动构造的 T 也走
+// 替换对象（复制抛出、o 变空）；可移动的 T 从 1eb028c 起就如此（移动抛出、o 变空）。
+// 关异常的构建里复制 / 移动不能真的抛，就数它们被调用了几次。
+bool relocationsArmed = false;
+int armedRelocations = 0;
+
+void relocateOrThrow() noexcept(false) {
+    if (not relocationsArmed) return;
+    ++armedRelocations;
+#if CO2_HAS_EXCEPTIONS
+    throw std::runtime_error{"relocation"};
+#endif
+}
+
+struct ThrowingCopyFromInt {
+    explicit ThrowingCopyFromInt(int v) noexcept : value{v} {}
+    ThrowingCopyFromInt(ThrowingCopyFromInt const& other) noexcept(false)
+        : value{other.value} {
+        relocateOrThrow();
+    }
+    ThrowingCopyFromInt(ThrowingCopyFromInt&&) = delete;
+    int value;
+};
+
+struct ThrowingMoveFromInt {
+    explicit ThrowingMoveFromInt(int v) noexcept : value{v} {}
+    ThrowingMoveFromInt(ThrowingMoveFromInt const& other) noexcept(false)
+        : value{other.value} {
+        relocateOrThrow();
+    }
+    ThrowingMoveFromInt(ThrowingMoveFromInt&& other) noexcept(false)
+        : value{other.value} {
+        relocateOrThrow();
+    }
+    int value;
+};
+
+template <class T> bool assignsAnIntDirectly() {
+    co2::optional<T> target;
+    target.emplace(3);
+    armedRelocations = 0;
+    relocationsArmed = true;
+#if CO2_HAS_EXCEPTIONS
+    try {
+        target = 42;
+    } catch (std::runtime_error const&) {
+    }
+#else
+    target = 42;
+#endif
+    relocationsArmed = false;
+    return armedRelocations == 0 && target.has_value() && target->value == 42;
+}
+
+void assignmentFromAnotherTypeConstructsInPlace() {
+    CHECK(assignsAnIntDirectly<ThrowingCopyFromInt>());
+    CHECK(assignsAnIntDirectly<ThrowingMoveFromInt>());
+}
+
 // 删除了移动构造、但可复制的 T：optional 的移动构造 / 移动赋值退回复制，opt = {} 照常
 // 清空（codex3#7，与 std::optional 一致）。
 struct CopyOnly {
@@ -897,6 +957,7 @@ int main() {
     containersOfNonCopyableOptionalsAndResultsGrowByMoving();
     bracesClearAnOptional();
     anOptionalOfACopyOnlyTypeMovesByCopying();
+    assignmentFromAnotherTypeConstructsInPlace();
     assignmentFromAnOptionalOwnedByTheTarget();
     assignmentOfACopyOnlyValueFromAnOptionalOwnedByTheTarget();
     return 0;
