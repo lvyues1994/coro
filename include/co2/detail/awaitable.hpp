@@ -57,10 +57,14 @@ template <class Awaitable> Awaitable&& toAwaiter(Awaitable&& awaitable, Rank<0>)
 
 // awaitable → awaiter。查找顺序与标准一致：成员 operator co_await，非成员
 // operator co_await，否则 awaitable 本身就是 awaiter。
+//
+// 库里调用 getAwaiter / toAwaiter 一律写全限定名（codex3#2）：不限定的调用会做参数
+// 依赖查找，awaitable 所在命名空间里碰巧同名的函数会混进候选，甚至胜出，等待的结果
+// 就变了。非成员 operator_co_await 是有意经 ADL 查找的扩展点，不在此列。
 template <class Awaitable>
 auto getAwaiter(Awaitable&& awaitable)
-    -> decltype(toAwaiter(std::forward<Awaitable>(awaitable), Rank<4>{})) {
-    return toAwaiter(std::forward<Awaitable>(awaitable), Rank<4>{});
+    -> decltype(::co2::detail::toAwaiter(std::forward<Awaitable>(awaitable), Rank<4>{})) {
+    return ::co2::detail::toAwaiter(std::forward<Awaitable>(awaitable), Rank<4>{});
 }
 
 // ---- awaiter 在帧里的形式 ----
@@ -123,7 +127,8 @@ template <class Awaiter> struct AwaiterStorage<Awaiter&> {
 
 template <class Awaitable>
 using AwaiterOf =
-    typename AwaiterStorage<decltype(getAwaiter(std::declval<Awaitable>()))>::type;
+    typename AwaiterStorage<decltype(::co2::detail::getAwaiter(
+        std::declval<Awaitable>()))>::type;
 
 // 按值交出 await_resume() 结果的地方（syncWait、asResult）用的值类型：decay，但拒绝
 // 内置数组的引用。decay 会把数组引用变成指向 awaiter 成员的指针，而 awaiter 在结果

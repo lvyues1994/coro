@@ -189,8 +189,8 @@ template <class Promise, class Params, class Body> struct FrameCore {
     // 不了 bodyAlive 已经是 false（中间夹着 promise 的入口调用），于是把"对已结束生命
     // 期的局部再跑一遍析构"当成可能路径，报 -Wmaybe-uninitialized，-Werror 下构建失败。
     FrameHeader* awaitFinalSuspend() noexcept {
-        auto& awaiter =
-            slot.template emplace<FinalAwaiter>(getAwaiter(promise().final_suspend()));
+        auto& awaiter = slot.template emplace<FinalAwaiter>(
+            ::co2::detail::getAwaiter(promise().final_suspend()));
         if (awaiter.await_ready()) {
             awaiter.await_resume();
             destroySelf();
@@ -671,7 +671,7 @@ Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise&
 
     auto returned = promise.get_return_object();
     auto& initial = core.slot.template emplace<typename Core::InitialAwaiter>(
-        getAwaiter(promise.initial_suspend()));
+        ::co2::detail::getAwaiter(promise.initial_suspend()));
     if (initial.await_ready()) {
         guard.header = nullptr;
         core.handle()

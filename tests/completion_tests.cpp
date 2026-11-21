@@ -987,6 +987,46 @@ void asResultDestroysEveryInnerAwaiterItBuilt() {
     CHECK(liveInnerAwaiters == 0);
 }
 
+// awaitable 所在命名空间里有个无关的同名函数 getAwaiter（codex3#2）：库内部的调用
+// 写全限定名，不经 ADL 选中它。非模板的同名函数比库里的函数模板更匹配，若混进候选
+// 就会胜出，asResult 等到的值会从 3 变成 9。
+namespace adl {
+
+struct Ready {
+    int value;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const { return value; }
+};
+
+struct Producer {
+    Ready operator_co_await() && { return Ready{3}; }
+};
+
+Ready getAwaiter(Producer&&) { return Ready{9}; }
+
+} // namespace adl
+
+auto awaitsAProducer(int& plain, int& wrapped)
+    CO2_BEG(co2::Task<>, (plain, wrapped), co2::optional<co2::Result<int>> result;) {
+    CO2_AWAIT_SET(plain, adl::Producer{});
+    CO2_AWAIT_SET(result, co2::asResult(adl::Producer{}));
+    wrapped = result->value();
+}
+CO2_END
+
+void anUnrelatedGetAwaiterInTheAwaitablesNamespaceIsIgnored() {
+    // 不限定的调用经 ADL 确实会找到它，而且胜过库里的模板。
+    CHECK(getAwaiter(adl::Producer{}).value == 9);
+    auto plain = 0;
+    auto wrapped = 0;
+    co2::syncWait(awaitsAProducer(plain, wrapped));
+    CHECK(plain == 3);
+    CHECK(wrapped == 3);
+    auto const root = co2::syncWait(co2::asResult(adl::Producer{}));
+    CHECK(root.has_value() && root->value() == 3);
+}
+
 } // namespace
 
 int main() {
@@ -1028,5 +1068,6 @@ int main() {
     asResultCatchesExceptionsThrownWhileGettingTheAwaiter();
 #endif
     asResultDestroysEveryInnerAwaiterItBuilt();
+    anUnrelatedGetAwaiterInTheAwaitablesNamespaceIsIgnored();
     return 0;
 }

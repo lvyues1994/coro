@@ -122,12 +122,12 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
     AsResultAwaiter(AsResultLaunch, Awaitable&& awaitable) noexcept {
 #if CO2_HAS_EXCEPTIONS
         try {
-            constructInner(getAwaiter(std::forward<Awaitable>(awaitable)));
+            constructInner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)));
         } catch (...) {
             launchFailure = std::current_exception();
         }
 #else
-        constructInner(getAwaiter(std::forward<Awaitable>(awaitable)));
+        constructInner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)));
 #endif
     }
 
