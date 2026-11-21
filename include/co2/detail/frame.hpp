@@ -312,9 +312,24 @@ struct BodyBase {};
 // 宏生成的参数列表以它收尾，这样 0 个参数时也没有悬空逗号。
 struct NoMoreParams {};
 
+// promise 的构造函数要经隐式转换取实参时（只接受 Ticket const&，参数副本是能转换成
+// Ticket 的 Source），转换出的临时对象在这条 new 表达式所在的完整表达式末尾、promise
+// 构造好之后才析构；它抛出时异常离开本函数，ramp 的回滚还不知道 promise 已经构造。
+// 所以 new 表达式给出的指针在同一个完整表达式里交给守卫，由它析构 promise（codex5#6）；
+// 正常路径上清空守卫。用守卫而不是 try / catch：禁用异常的构建里也能编译，析构体在那里
+// 被消去。
 template <class Promise, class... Params>
 Promise* constructPromiseAt(void* const at, std::true_type, Params&... params) {
-    return ::new (at) Promise(params...);
+    struct DestroyOnFailure {
+        Promise* promise;
+        ~DestroyOnFailure() {
+            if (promise != nullptr) promise->~Promise();
+        }
+    } guard{nullptr};
+    guard.promise = ::new (at) Promise(params...);
+    auto* const promise = guard.promise;
+    guard.promise = nullptr;
+    return promise;
 }
 
 template <class Promise, class... Params>
@@ -536,7 +551,10 @@ struct CoroutineFrame
                   not HasPromiseOperatorNew<Promise>::value>;
 
     // 分配并初始化帧：参数副本 → promise（能用参数副本构造就传入）→ 局部（Body）。
-    // `makeParams(void*)` 在给定地址上构造参数副本：帧先分配，参数再直接移动进去。
+    // `makeParams(void*, bool& built)` 在给定地址上构造参数副本（帧先分配，参数再直接
+    // 移动进去），并在 placement new 所在的同一个完整表达式里把 built 置为真
+    // （codex5#6）：形参类型的移动 / 复制构造函数若带默认实参，那个临时对象在参数副本
+    // 构造好之后才析构，它抛出时回滚必须已经知道要析构参数副本。
     // 返回空表示分配失败且 promise 提供了 get_return_object_on_allocation_failure。
     // 成功时 `promise` 是构造 promise 的 new 表达式给出的指针，ramp 直接用它。
     template <class MakeParams>
@@ -573,8 +591,7 @@ struct CoroutineFrame
             }
         } rollback{frame, false, false};
 
-        makeParams(static_cast<void*>(frame->core.paramsStorage));
-        rollback.paramsBuilt = true;
+        makeParams(static_cast<void*>(frame->core.paramsStorage), rollback.paramsBuilt);
         auto& params = frame->core.params();
         promise = ::co2::detail::constructPromiseFor<Promise>(
             params, frame->core.prefix.promise.address(), 0);
@@ -725,7 +742,8 @@ Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* cons
     return ::co2::detail::runRamp<Return>(*frame, *promise);
 }
 
-// `makeParams(void*)` 在帧内给定的地址上构造 Params（宏生成：把函数参数转发进去）。
+// `makeParams(void*, bool& built)` 在帧内给定的地址上构造 Params（宏生成：把函数参数
+// 转发进去），在同一个完整表达式里置位 built（见 CoroutineFrame::create）。
 template <class Return, class Promise, class Body, class Params, class MakeParams,
           class Allocator>
 Return startCoroutine(MakeParams&& makeParams, Allocator const& allocator) {

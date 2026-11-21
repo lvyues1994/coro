@@ -489,6 +489,35 @@ template <class Awaiter> bool awaitingCleansUp() {
     return result.has_value() and result->hasError() and live == 0;
 }
 
+// 帧里的参数副本：按值形参的移动构造带 Extra，参数副本构造好之后它才抛出。
+auto takesTracked(Tracked tracked) CO2_BEG(co2::Task<int>, (tracked)) {
+    CO2_RETURN(1);
+}
+CO2_END
+
+// 帧里的 promise：构造函数只接受 Ticket const&，参数副本是 Source，隐式转换出的 Ticket
+// 在 promise 构造好之后才析构并抛出。
+int livePromises = 0;
+
+struct FromTicket {
+    struct promise_type {
+        promise_type(conversion_temporary::Ticket const&) noexcept { ++livePromises; }
+        promise_type(promise_type const&) = delete;
+        promise_type& operator=(promise_type const&) = delete;
+        ~promise_type() { --livePromises; }
+        FromTicket get_return_object() noexcept { return {}; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto takesSource(conversion_temporary::Source source) CO2_BEG(FromTicket, (source)) {
+    CO2_RETURN();
+}
+CO2_END
+
 } // namespace default_argument
 
 #endif
@@ -548,6 +577,24 @@ void aThrowingTemporaryAfterConstructionLeavesNothingBehind() {
         CHECK(target.hasValue());
     }
     CHECK(live == 0);
+
+    // codex5#6：ramp 里的参数副本与 promise。实参移入形参带的 Extra 在调用方的完整
+    // 表达式末尾才析构，先析构的是帧里那个。
+    live = 0;
+    {
+        Tracked argument;
+        CHECK(thrownBy([&] {
+                  extraThrows = 1;
+                  static_cast<void>(takesTracked(std::move(argument)));
+              }) == 43);
+    }
+    CHECK(live == 0);
+    livePromises = 0;
+    CHECK(thrownBy([] {
+              conversion_temporary::ticketThrows = true;
+              takesSource(conversion_temporary::Source{});
+          }) == 42);
+    CHECK(livePromises == 0);
 
     // codex5#4：awaiter 槽的三条路。
     CHECK((awaitingCleansUp<TrackedAwaiter<8, alignof(void*)>>()));

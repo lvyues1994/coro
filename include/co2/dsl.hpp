@@ -73,11 +73,13 @@
                             captures)::co2::detail::NoMoreParams{});                   \
             }                                                                          \
         };                                                                             \
-        auto const _co2_make_params = [&](void* const _co2_at) {                       \
-            ::new (_co2_at) _co2_capture_pack{                                         \
-                CO2_DETAIL_PP_CAT(CO2_DETAIL_SELF_FORWARD_, object_parameter)          \
-                    CO2_DETAIL_PP_TUPLE_FOR_EACH(CO2_DETAIL_CAPTURE_FORWARD,           \
-                                                 captures)};                           \
+        auto const _co2_make_params = [&](void* const _co2_at, bool& _co2_built) {     \
+            _co2_built = (static_cast<void>(::new (_co2_at) _co2_capture_pack{         \
+                              CO2_DETAIL_PP_CAT(CO2_DETAIL_SELF_FORWARD_,              \
+                                                object_parameter)                      \
+                                  CO2_DETAIL_PP_TUPLE_FOR_EACH(                        \
+                                      CO2_DETAIL_CAPTURE_FORWARD, captures)}),         \
+                          true);                                                       \
         };                                                                             \
         struct _co2_body final : ::co2::detail::BodyBase {                             \
             CO2_DETAIL_PP_CAT(CO2_DETAIL_SELF_BODY_MEMBER_, object_parameter)          \
