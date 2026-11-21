@@ -222,5 +222,13 @@ SuspendOutcome suspendWith(Awaiter& awaiter, coroutine_handle<Promise> const han
     return SuspendKind<Result>::apply(awaiter, handle);
 }
 
+// 问一次 await_ready()：未就绪时给出 awaiter 的地址，就绪时给出空。挂起点的展开在 if 的
+// 条件里用它声明 _co2_awaiter（codex6#1）：声明随条件一起出现，awaitable 表达式求值时
+// 这个名字只在它自己的初始化式里可见，表达式若提到用户自己的 _co2_awaiter，就成了在
+// auto 变量自己的初始化式里用它，编译错误，而不是静默地拿到宏的 awaiter 指针。
+template <class Awaiter> Awaiter* unlessReady(Awaiter& awaiter) {
+    return awaiter.await_ready() ? nullptr : std::addressof(awaiter);
+}
+
 } // namespace detail
 } // namespace co2

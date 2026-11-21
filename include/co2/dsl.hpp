@@ -15,6 +15,16 @@
 // 捕获列表必须是括号包裹的参数名（by-value 参数被移动进帧，引用保持引用）；捕获
 // 列表之后的声明成为帧成员（跨挂起点存活的局部）。挂起点标签取 __LINE__，同一行
 // 只能有一个挂起点。
+//
+// 以 _co2_ 开头的名字留给宏的展开使用。协程的参数、帧局部与协程体里的名字取这些名字时
+// 的约定（codex6#1）：
+//   - 宏不引入任何能遮蔽函数参数的名字：参数在帧里的副本、promise 的构造、协程体里的
+//     引用都取到用户的参数，参数名是 _co2_at、_co2_built、_co2_params 也一样；
+//   - 与 ramp 最外层块里的宏名字（_co2_allocator、_co2_capture_pack、_co2_body、
+//     _co2_make_params、_co2_params_slot、_co2_return_type、_co2_promise_type、
+//     _co2_capture_type_<参数名> 等）同名的参数是重复声明，编译错误；
+//   - 挂起点展开里可见的名字见 CO2_DETAIL_AWAIT_IMPL 前的说明；_co2_final_suspend 是
+//     CO2_END 的标签，同名的用户标签编译错误。
 
 #define CO2_DETAIL_CAPTURE_TYPE(name)                                                  \
     using CO2_DETAIL_PP_CAT(_co2_capture_type_, name) = decltype(name);
@@ -51,7 +61,8 @@
 //
 // 参数副本由 _co2_make_params 直接在帧里构造：它按引用捕获函数参数，等帧分配好之后才
 // 把 by-value 参数移动进去——与标准一样恰好一次移动，中间没有栈上的副本。allocator
-// 表达式在此之前求值。
+// 表达式在此之前求值。lambda 没有形参，地址与构造标志在 _co2_params_slot 里，函数参数
+// 因此不会被同名的形参遮蔽（codex6#1，见 detail::ParamsSlot）。
 #define CO2_DETAIL_BEG_IMPL(object_parameter, return_type, allocator, captures, ...)   \
     ->CO2_DETAIL_PP_REMOVE_PARENS(return_type) {                                       \
         using _co2_return_type = CO2_DETAIL_PP_REMOVE_PARENS(return_type);             \
@@ -73,13 +84,14 @@
                             captures)::co2::detail::NoMoreParams{});                   \
             }                                                                          \
         };                                                                             \
-        auto const _co2_make_params = [&](void* const _co2_at, bool& _co2_built) {     \
-            _co2_built = (static_cast<void>(::new (_co2_at) _co2_capture_pack{         \
-                              CO2_DETAIL_PP_CAT(CO2_DETAIL_SELF_FORWARD_,              \
-                                                object_parameter)                      \
-                                  CO2_DETAIL_PP_TUPLE_FOR_EACH(                        \
-                                      CO2_DETAIL_CAPTURE_FORWARD, captures)}),         \
-                          true);                                                       \
+        ::co2::detail::ParamsSlot _co2_params_slot;                                    \
+        auto const _co2_make_params = [&] {                                            \
+            _co2_params_slot.built =                                                   \
+                (static_cast<void>(::new (_co2_params_slot.at) _co2_capture_pack{      \
+                     CO2_DETAIL_PP_CAT(CO2_DETAIL_SELF_FORWARD_, object_parameter)     \
+                         CO2_DETAIL_PP_TUPLE_FOR_EACH(CO2_DETAIL_CAPTURE_FORWARD,      \
+                                                      captures)}),                     \
+                 true);                                                                \
         };                                                                             \
         struct _co2_body final : ::co2::detail::BodyBase {                             \
             CO2_DETAIL_PP_CAT(CO2_DETAIL_SELF_BODY_MEMBER_, object_parameter)          \
@@ -117,7 +129,7 @@
         ;                                                                              \
         return ::co2::detail::startCoroutine<_co2_return_type, _co2_promise_type,      \
                                              _co2_body, _co2_capture_pack>(            \
-            _co2_make_params, _co2_allocator);                                         \
+            _co2_make_params, _co2_params_slot, _co2_allocator);                       \
         }
 
 #define CO2_DETAIL_BEG_WITH_LOCALS(return_type, captures, ...)                         \
@@ -211,35 +223,45 @@
 //
 // 构造 awaiter 与第一次 await_ready 必须在同一个完整表达式（if 的条件）里：表达式里的
 // 其余临时对象（awaiter 可能借用它们）活到 await_ready 之后才析构（与 cb51fc2 一致），
-// 见设计稿 D10。awaiter 的地址顺手记进 _co2_awaiter——placement new 给出的指针，
+// 见设计稿 D10。未就绪时 awaiter 的地址记进 _co2_awaiter——placement new 给出的指针，
 // await_suspend 直接用它，不再 launder。
+//
+// 宏引入的名字尽量不改变用户表达式的含义（codex6#1）。用户的 awaitable 表达式与
+// resume 目标（CO2_AWAIT_SET 的变量）都写在这段展开里，它们看得见的宏名字只有：
+//   - _co2_awaiter：在 if 的条件里声明，表达式只在它自己的初始化式里看见它，提到它
+//     就是 auto 变量用在自己的初始化式里，编译错误；
+//   - _co2_context（operator() 的形参）与 _co2_resumed（resume 目标看得见）：捕获、
+//     帧局部或无初始化式的栈局部取这两个名字时被它们遮蔽。类型对不上时编译错误；只在
+//     类型恰好对得上时静默（例如 awaiter 能由它自己 await_resume() 的结果赋值）。不用
+//     占位成员把这种情形变成重复声明：那会让 -Wshadow 在每个挂起点报警。
+// awaiter 的类型不起别名，直接重复类型记号；_co2_next 关在内层块里，resume 目标看不见
+// 它。以 _co2_ 开头的名字留给宏使用，见文件开头。
 //
 // 不挂起（await_ready 为真，或 await_suspend 返回 false）时控制流顺着走进 case 标签：
 // 这是有意的贯穿，标注出来，见 config.hpp 的 CO2_DETAIL_FALLTHROUGH。
 #define CO2_DETAIL_AWAIT_IMPL(awaiter_type, resume, awaitable_expression, unique)      \
     do {                                                                               \
-        using _co2_awaiter_type = CO2_DETAIL_PP_REMOVE_PARENS_I awaiter_type;          \
         _co2_context.suspendPoint = CO2_DETAIL_SUSPEND_POINT(unique);                  \
-        {                                                                              \
-            _co2_awaiter_type* _co2_awaiter;                                           \
-            if (not(_co2_awaiter = ::std::addressof(                                   \
-                        _co2_context.template emplaceAwaiter<_co2_awaiter_type>(       \
-                            ::co2::detail::getAwaiter(awaitable_expression))))         \
-                       ->await_ready()) {                                              \
-                _co2_context.markSuspended();                                          \
-                auto const _co2_outcome =                                              \
-                    ::co2::detail::suspendWith(*_co2_awaiter, _co2_context.handle());  \
-                if (_co2_outcome.suspended) return _co2_outcome.next;                  \
-                _co2_context.markRunning();                                            \
-            }                                                                          \
+        if (auto* const _co2_awaiter = ::co2::detail::unlessReady(                     \
+                _co2_context.template emplaceAwaiter<CO2_DETAIL_PP_REMOVE_PARENS_I     \
+                                                         awaiter_type>(                \
+                    ::co2::detail::getAwaiter(awaitable_expression)))) {               \
+            _co2_context.markSuspended();                                              \
+            auto const _co2_outcome =                                                  \
+                ::co2::detail::suspendWith(*_co2_awaiter, _co2_context.handle());      \
+            if (_co2_outcome.suspended) return _co2_outcome.next;                      \
+            _co2_context.markRunning();                                                \
         }                                                                              \
         CO2_DETAIL_FALLTHROUGH;                                                        \
     case CO2_DETAIL_SUSPEND_POINT(unique):                                             \
         {                                                                              \
-            auto& _co2_resumed = _co2_context.template awaiter<_co2_awaiter_type>();   \
-            ::co2::detail::FrameHeader* _co2_next = nullptr;                           \
-            if (_co2_context.finishUnlessValue(_co2_resumed, _co2_next))               \
-                return _co2_next;                                                      \
+            auto& _co2_resumed = _co2_context.template awaiter<                        \
+                CO2_DETAIL_PP_REMOVE_PARENS_I awaiter_type>();                         \
+            {                                                                          \
+                ::co2::detail::FrameHeader* _co2_next = nullptr;                       \
+                if (_co2_context.finishUnlessValue(_co2_resumed, _co2_next))           \
+                    return _co2_next;                                                  \
+            }                                                                          \
             resume(_co2_resumed.await_resume());                                       \
             _co2_context.resetAwaiterAs(_co2_resumed);                                 \
         }                                                                              \

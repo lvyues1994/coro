@@ -877,6 +877,73 @@ void awaitsKeepTheirGuarantees() {
 #endif
 }
 
+// ---- codex6#1：宏引入的名字不改变用户名字的含义 ----
+//
+// 参数、帧局部与 awaitable 表达式里的类型取宏内部用的名字时，取到的必须是用户自己的
+// 那个：在帧里构造参数副本的 lambda 曾以 _co2_at / _co2_built 为形参，同名的函数参数
+// 被它遮蔽（读到构造标志 false、帧里的地址）；挂起点曾以 _co2_awaiter_type 为 awaiter
+// 类型的别名、以 _co2_next 为与 resume 目标同在一个块里的局部。其余宏名字与用户名字
+// 冲突时是编译错误（见 dsl.hpp 开头）。
+
+struct ReadyValue {
+    int value;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return value; }
+};
+
+struct _co2_awaiter_type {
+    int value = 6;
+};
+
+int macroNameMarker = 7;
+
+auto readsBuilt(int _co2_built) CO2_BEG(co2::Task<int>, (_co2_built)) {
+    CO2_RETURN(_co2_built);
+}
+CO2_END
+
+auto readsAt(void* _co2_at) CO2_BEG(co2::Task<int>, (_co2_at)) {
+    CO2_RETURN(*static_cast<int*>(_co2_at));
+}
+CO2_END
+
+auto readsOtherNames(int _co2_params, int _co2_outcome, int _co2_slot)
+    CO2_BEG(co2::Task<int>, (_co2_params, _co2_outcome, _co2_slot)) {
+    CO2_RETURN(_co2_params * 100 + _co2_outcome * 10 + _co2_slot);
+}
+CO2_END
+
+auto resumesIntoNext() CO2_BEG(co2::Task<int>, (), int _co2_next{};) {
+    CO2_AWAIT_SET(_co2_next, ReadyValue{5});
+    CO2_RETURN(_co2_next);
+}
+CO2_END
+
+auto awaitsWithAwaiterTypeName() CO2_BEG(co2::Task<int>, (), int got{};) {
+    CO2_AWAIT_SET(got, ReadyValue{_co2_awaiter_type{}.value});
+    CO2_RETURN(got);
+}
+CO2_END
+
+struct MacroNameMember {
+    int offset = 30;
+    auto readsBuilt(int _co2_built) const CO2_BEG_MEMBER(co2::Task<int>, (_co2_built)) {
+        CO2_RETURN(self->offset + _co2_built);
+    }
+    CO2_END
+};
+
+void macroNamesDoNotChangeTheMeaningOfUserNames() {
+    CHECK(*co2::syncWait(readsBuilt(42)) == 42);
+    CHECK(*co2::syncWait(readsAt(&macroNameMarker)) == 7);
+    CHECK(*co2::syncWait(readsOtherNames(1, 2, 3)) == 123);
+    CHECK(*co2::syncWait(resumesIntoNext()) == 5);
+    CHECK(*co2::syncWait(awaitsWithAwaiterTypeName()) == 6);
+    MacroNameMember const member{};
+    CHECK(*co2::syncWait(member.readsBuilt(12)) == 42);
+}
+
 } // namespace
 
 int main() {
@@ -893,5 +960,6 @@ int main() {
     aThrowingConversionKeepsTheOldValue();
 #endif
     awaitsKeepTheirGuarantees();
+    macroNamesDoNotChangeTheMeaningOfUserNames();
     std::cout << "regression guard tests passed\n";
 }

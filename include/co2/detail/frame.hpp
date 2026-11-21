@@ -366,6 +366,21 @@ Promise* constructPromiseFor(Params&, void* const at, long) {
     return ::new (at) Promise();
 }
 
+// ---- 参数副本的构造 ----
+//
+// 宏生成的 _co2_make_params 是一个按引用捕获函数参数的无参 lambda：create 把帧里参数
+// 副本的地址写进 at，lambda 在那里构造参数副本，并在同一个完整表达式里置位 built。
+//
+// 地址与标志不作 lambda 的形参（codex6#1）：形参与函数参数处在 lambda 体的同一个查找
+// 范围里，函数参数恰好同名（_co2_at、_co2_built）时被形参遮蔽，参数副本静默地拿到了
+// 地址或标志。它们放在 ramp 最外层块里的一个局部（_co2_params_slot）里，lambda 按引用
+// 捕获：那个块里已有的名字不可能再是函数参数的名字（同名即重复声明，编译错误），所以
+// 它遮蔽不了任何函数参数。
+struct ParamsSlot {
+    void* at;
+    bool built;
+};
+
 // ---- 分配：promise 的 operator new / operator delete /
 // get_return_object_on_allocation_failure ----
 
@@ -551,15 +566,15 @@ struct CoroutineFrame
                   not HasPromiseOperatorNew<Promise>::value>;
 
     // 分配并初始化帧：参数副本 → promise（能用参数副本构造就传入）→ 局部（Body）。
-    // `makeParams(void*, bool& built)` 在给定地址上构造参数副本（帧先分配，参数再直接
-    // 移动进去），并在 placement new 所在的同一个完整表达式里把 built 置为真
-    // （codex5#6）：形参类型的移动 / 复制构造函数若带默认实参，那个临时对象在参数副本
-    // 构造好之后才析构，它抛出时回滚必须已经知道要析构参数副本。
+    // `makeParams()` 在 slot.at 上构造参数副本（帧先分配，参数再直接移动进去），并在
+    // placement new 所在的同一个完整表达式里把 slot.built 置为真（codex5#6）：形参类型的
+    // 移动 / 复制构造函数若带默认实参，那个临时对象在参数副本构造好之后才析构，它抛出时
+    // 回滚必须已经知道要析构参数副本。
     // 返回空表示分配失败且 promise 提供了 get_return_object_on_allocation_failure。
     // 成功时 `promise` 是构造 promise 的 new 表达式给出的指针，ramp 直接用它。
     template <class MakeParams>
-    static CoroutineFrame* create(MakeParams&& makeParams, Allocator const& allocator,
-                                  Promise*& promise) {
+    static CoroutineFrame* create(MakeParams&& makeParams, ParamsSlot& slot,
+                                  Allocator const& allocator, Promise*& promise) {
         static_assert(
             std::is_standard_layout<CoroutineFrame>::value,
             "the coroutine frame must stay standard-layout so that the header, "
@@ -581,17 +596,19 @@ struct CoroutineFrame
         // 向外。用守卫而不是 try / catch：同一份代码在禁用异常的构建里也能编译。
         struct Rollback {
             CoroutineFrame* frame;
-            bool paramsBuilt;
+            ParamsSlot& params;
             bool promiseBuilt;
             ~Rollback() {
                 if (frame == nullptr) return;
                 if (promiseBuilt) frame->core.promise().~Promise();
-                if (paramsBuilt) frame->core.params().~Params();
+                if (params.built) frame->core.params().~Params();
                 release(frame);
             }
-        } rollback{frame, false, false};
+        } rollback{frame, slot, false};
 
-        makeParams(static_cast<void*>(frame->core.paramsStorage), rollback.paramsBuilt);
+        slot.at = static_cast<void*>(frame->core.paramsStorage);
+        slot.built = false;
+        makeParams();
         auto& params = frame->core.params();
         promise = ::co2::detail::constructPromiseFor<Promise>(
             params, frame->core.prefix.promise.address(), 0);
@@ -742,14 +759,16 @@ Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* cons
     return ::co2::detail::runRamp<Return>(*frame, *promise);
 }
 
-// `makeParams(void*, bool& built)` 在帧内给定的地址上构造 Params（宏生成：把函数参数
-// 转发进去），在同一个完整表达式里置位 built（见 CoroutineFrame::create）。
+// `makeParams()` 在 slot.at 上构造 Params（宏生成：把函数参数转发进去），在同一个完整
+// 表达式里置位 slot.built（见 ParamsSlot 与 CoroutineFrame::create）。
 template <class Return, class Promise, class Body, class Params, class MakeParams,
           class Allocator>
-Return startCoroutine(MakeParams&& makeParams, Allocator const& allocator) {
+Return startCoroutine(MakeParams&& makeParams, ParamsSlot& slot,
+                      Allocator const& allocator) {
     using Frame = CoroutineFrame<Promise, Params, Body, Allocator>;
     Promise* promise = nullptr;
-    auto* const frame = Frame::create(std::forward<MakeParams>(makeParams), allocator, promise);
+    auto* const frame =
+        Frame::create(std::forward<MakeParams>(makeParams), slot, allocator, promise);
     return ::co2::detail::startCoroutineWith<Return>(frame, promise,
                                                      typename Frame::HasFailureObject{});
 }
