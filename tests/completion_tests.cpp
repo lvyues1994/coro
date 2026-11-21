@@ -1027,6 +1027,39 @@ void anUnrelatedGetAwaiterInTheAwaitablesNamespaceIsIgnored() {
     CHECK(root.has_value() && root->value() == 3);
 }
 
+#if CO2_CPLUSPLUS >= 201703L
+// operator_co_await 按值交出一个删除了移动构造、只能复制的 awaiter（codex3#3）。C++17
+// 起纯右值直接初始化 asResult 的内层，不需要移动；包装搬进帧时退回复制。C++14 里这样
+// 的类型本来就无法按值返回，所以只在 C++17 起测。
+struct CopyOnlyAwaiter {
+    CopyOnlyAwaiter() = default;
+    CopyOnlyAwaiter(CopyOnlyAwaiter const&) = default;
+    CopyOnlyAwaiter(CopyOnlyAwaiter&&) = delete;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const { return 4; }
+};
+
+struct HandsOutACopyOnlyAwaiter {
+    CopyOnlyAwaiter operator_co_await() && { return CopyOnlyAwaiter{}; }
+};
+
+auto awaitsACopyOnlyAwaiter(int& sum)
+    CO2_BEG(co2::Task<>, (sum), co2::optional<co2::Result<int>> number;) {
+    CO2_AWAIT_SET(number, co2::asResult(HandsOutACopyOnlyAwaiter{}));
+    sum += number->value();
+}
+CO2_END
+
+void asResultAcceptsAnAwaiterThatCanOnlyBeCopied() {
+    auto sum = 0;
+    co2::syncWait(awaitsACopyOnlyAwaiter(sum));
+    CHECK(sum == 4);
+    auto const root = co2::syncWait(co2::asResult(HandsOutACopyOnlyAwaiter{}));
+    CHECK(root.has_value() && root->value() == 4);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -1069,5 +1102,8 @@ int main() {
 #endif
     asResultDestroysEveryInnerAwaiterItBuilt();
     anUnrelatedGetAwaiterInTheAwaitablesNamespaceIsIgnored();
+#if CO2_CPLUSPLUS >= 201703L
+    asResultAcceptsAnAwaiterThatCanOnlyBeCopied();
+#endif
     return 0;
 }

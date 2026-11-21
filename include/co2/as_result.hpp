@@ -122,12 +122,12 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
     AsResultAwaiter(AsResultLaunch, Awaitable&& awaitable) noexcept {
 #if CO2_HAS_EXCEPTIONS
         try {
-            constructInner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)));
+            launchInner(std::forward<Awaitable>(awaitable));
         } catch (...) {
             launchFailure = std::current_exception();
         }
 #else
-        constructInner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)));
+        launchInner(std::forward<Awaitable>(awaitable));
 #endif
     }
 
@@ -137,12 +137,12 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
         launchFailure = std::move(other.launchFailure);
         if (not other.engaged) return;
         try {
-            constructInner(std::move(other.inner));
+            constructInner(static_cast<InnerSource>(other.inner));
         } catch (...) {
             launchFailure = std::current_exception();
         }
 #else
-        constructInner(std::move(other.inner));
+        constructInner(static_cast<InnerSource>(other.inner));
 #endif
     }
 
@@ -213,6 +213,21 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
     using AsResultStorage<Inner>::inner;
     using AsResultStorage<Inner>::launchFailure;
     using AsResultStorage<Inner>::engaged;
+
+    // 取内层 awaiter 的调用直接写在 placement new 里（codex3#3）：getAwaiter 交出纯右值
+    // 时，C++17 起由它直接初始化内层，不经过移动构造，删除了移动构造、只能复制的
+    // awaiter 也能用。若先经转发参数传进 constructInner，纯右值已经物化成临时对象，
+    // 就只能再移动一次。
+    template <class Awaitable> void launchInner(Awaitable&& awaitable) {
+        ::new (static_cast<void*>(std::addressof(inner)))
+            Inner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)));
+        engaged = true;
+    }
+
+    // 包装搬进帧时内层能移动就移动，不能移动（删除了移动构造）就复制。
+    using InnerSource =
+        typename std::conditional<std::is_move_constructible<Inner>::value, Inner&&,
+                                  Inner const&>::type;
 
     // 圆括号直接初始化：AwaiterRef 的构造函数是 explicit。
     template <class Source> void constructInner(Source&& source) {
