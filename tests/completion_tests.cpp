@@ -815,6 +815,96 @@ void everyWayOfTakingAnOutcomeTakesItOnce() {
 #endif
 }
 
+#if CO2_HAS_EXCEPTIONS
+// asResult 接住发起阶段的异常（codex#8）：await_ready / await_suspend 抛出的异常与
+// await_resume 抛出的一样变成错误，不越过 asResult。三种 await_suspend 返回类型都测。
+
+struct ThrowsFromAwaitReady {
+    bool await_ready() const { throw std::runtime_error{"ready"}; }
+    void await_suspend(co2::coroutine_handle<>) noexcept {}
+    int await_resume() { return 1; }
+};
+
+struct ThrowsFromVoidAwaitSuspend {
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(co2::coroutine_handle<>) {
+        throw std::runtime_error{"void-suspend"};
+    }
+    int await_resume() { return 1; }
+};
+
+struct ThrowsFromBoolAwaitSuspend {
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(co2::coroutine_handle<>) {
+        throw std::runtime_error{"bool-suspend"};
+    }
+    int await_resume() { return 1; }
+};
+
+struct ThrowsFromHandleAwaitSuspend {
+    bool await_ready() const noexcept { return false; }
+    co2::coroutine_handle<> await_suspend(co2::coroutine_handle<>) {
+        throw std::runtime_error{"handle-suspend"};
+    }
+    int await_resume() { return 1; }
+};
+
+// 不抛出时返回 false / 等待者自己：归一后的返回类型不能改变"不挂起"的意思。
+struct DeclinesToSuspend {
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(co2::coroutine_handle<>) noexcept { return false; }
+    int await_resume() { return 5; }
+};
+
+struct TransfersBackToTheAwaiter {
+    bool await_ready() const noexcept { return false; }
+    co2::coroutine_handle<> await_suspend(co2::coroutine_handle<> self) noexcept {
+        return self;
+    }
+    int await_resume() { return 6; }
+};
+
+std::string messageOf(co2::Result<int> const& result) {
+    if (not result.hasError()) return "<no error>";
+    try {
+        std::rethrow_exception(result.error().exception());
+    } catch (std::runtime_error const& e) {
+        return e.what();
+    } catch (...) {
+        return "<unexpected exception>";
+    }
+}
+
+auto launchFailuresBecomeErrors(std::vector<std::string>& messages)
+    CO2_BEG(co2::Task<>, (messages), co2::optional<co2::Result<int>> result;) {
+    CO2_AWAIT_SET(result, co2::asResult(ThrowsFromAwaitReady{}));
+    messages.push_back(messageOf(*result));
+    CO2_AWAIT_SET(result, co2::asResult(ThrowsFromVoidAwaitSuspend{}));
+    messages.push_back(messageOf(*result));
+    CO2_AWAIT_SET(result, co2::asResult(ThrowsFromBoolAwaitSuspend{}));
+    messages.push_back(messageOf(*result));
+    CO2_AWAIT_SET(result, co2::asResult(ThrowsFromHandleAwaitSuspend{}));
+    messages.push_back(messageOf(*result));
+    CO2_AWAIT_SET(result, co2::asResult(DeclinesToSuspend{}));
+    messages.push_back(result->hasValue() ? std::to_string(result->value()) : "<error>");
+    CO2_AWAIT_SET(result, co2::asResult(TransfersBackToTheAwaiter{}));
+    messages.push_back(result->hasValue() ? std::to_string(result->value()) : "<error>");
+}
+CO2_END
+
+void asResultCatchesExceptionsThrownWhileStartingTheOperation() {
+    std::vector<std::string> messages;
+    co2::syncWait(launchFailuresBecomeErrors(messages));
+    std::vector<std::string> const expected{
+        "ready", "void-suspend", "bool-suspend", "handle-suspend", "5", "6"};
+    CHECK(messages == expected);
+
+    // 根上直接 syncWait：异常同样被接成错误，而不是从 syncWait 抛出。
+    auto const root = co2::syncWait(co2::asResult(ThrowsFromVoidAwaitSuspend{}));
+    CHECK(root.has_value() && messageOf(*root) == "void-suspend");
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -851,5 +941,8 @@ int main() {
     asResultTurnsEveryCompletionIntoAValue();
     asResultWrapsAnyAwaitable();
     syncWaitOfAsResultHandsTheOutcomeToOrdinaryCode();
+#if CO2_HAS_EXCEPTIONS
+    asResultCatchesExceptionsThrownWhileStartingTheOperation();
+#endif
     return 0;
 }

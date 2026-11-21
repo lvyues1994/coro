@@ -41,13 +41,64 @@ template <class Awaiter> Completion completionOf(Awaiter&, std::false_type) noex
     return Completion::value();
 }
 
+#if CO2_HAS_EXCEPTIONS
+template <class Inner, class Promise>
+using InnerSuspendResult = decltype(std::declval<Inner&>().await_suspend(
+    std::declval<coroutine_handle<Promise> const&>()));
+
+// asResult 的 await_suspend 返回类型：内层 void / bool → bool，句柄 → coroutine_handle<>。
+template <class Raw> struct AsResultSuspend {
+    using type = coroutine_handle<>;
+    template <class Promise>
+    static coroutine_handle<> resumeSelf(coroutine_handle<Promise> const self) noexcept {
+        return self;
+    }
+};
+template <> struct AsResultSuspend<void> {
+    using type = bool;
+    template <class Promise> static bool resumeSelf(coroutine_handle<Promise>) noexcept {
+        return false;
+    }
+};
+template <> struct AsResultSuspend<bool> : AsResultSuspend<void> {};
+#endif
+
 // 自己没有 await_completion()，所以从不向上传播。
 template <class Inner> struct AsResultAwaiter {
     using Awaited = decltype(std::declval<Inner&>().await_resume());
     using ResultType = typename AsResultType<Awaited>::type;
 
     Inner inner;
+#if CO2_HAS_EXCEPTIONS
+    // 发起阶段（await_ready / await_suspend）抛出的异常。按标准它在 co_await 处抛进等待
+    // 者，越过 asResult；头部注释承诺"被包住的操作抛出的异常也被接成错误"，所以这里接
+    // 住、不挂起，在 await_resume 里交付为错误。
+    std::exception_ptr launchFailure{};
 
+    bool await_ready() {
+        try {
+            return static_cast<bool>(inner.await_ready());
+        } catch (...) {
+            launchFailure = std::current_exception();
+            return true;
+        }
+    }
+
+    // 带类型的句柄原样交给内层：它可能要读等待者的环境。返回类型归一：内层返回 void /
+    // bool 时为 bool（抛出时 false：不挂起）；返回句柄时为 coroutine_handle<>（抛出时返回
+    // 等待者自己：转移回自己，等价于不挂起）。
+    template <class Promise>
+    typename AsResultSuspend<InnerSuspendResult<Inner, Promise>>::type
+    await_suspend(coroutine_handle<Promise> const awaiting) {
+        using Raw = InnerSuspendResult<Inner, Promise>;
+        try {
+            return suspendInner(awaiting, std::is_void<Raw>{});
+        } catch (...) {
+            launchFailure = std::current_exception();
+            return AsResultSuspend<Raw>::resumeSelf(awaiting);
+        }
+    }
+#else
     auto await_ready() -> decltype(std::declval<Inner&>().await_ready()) {
         return inner.await_ready();
     }
@@ -58,8 +109,12 @@ template <class Inner> struct AsResultAwaiter {
         -> decltype(std::declval<Inner&>().await_suspend(awaiting)) {
         return inner.await_suspend(awaiting);
     }
+#endif
 
     ResultType await_resume() {
+#if CO2_HAS_EXCEPTIONS
+        if (launchFailure) return ResultType{Error{std::move(launchFailure)}};
+#endif
         auto completion =
             completionOf(inner, typename HasAwaitCompletion<Inner>::type{});
         if (completion.isStopped()) return ResultType::stopped();
@@ -76,6 +131,20 @@ template <class Inner> struct AsResultAwaiter {
     }
 
   private:
+#if CO2_HAS_EXCEPTIONS
+    template <class Promise>
+    bool suspendInner(coroutine_handle<Promise> const awaiting, std::true_type) {
+        inner.await_suspend(awaiting);
+        return true;
+    }
+
+    template <class Promise>
+    typename AsResultSuspend<InnerSuspendResult<Inner, Promise>>::type
+    suspendInner(coroutine_handle<Promise> const awaiting, std::false_type) {
+        return inner.await_suspend(awaiting);
+    }
+#endif
+
     ResultType resumeInner(std::false_type) { return ResultType{inner.await_resume()}; }
 
     ResultType resumeInner(std::true_type) {
