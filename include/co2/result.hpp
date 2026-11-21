@@ -47,19 +47,23 @@ template <class T> struct Result {
 
     // 错误码枚举直接构造出"错误"，理由同 Error 的枚举构造函数。
     //
-    // 例外：T 是能由这个枚举构造的类类型（典型是 Result<std::error_code>）时不提供
-    // 它。否则 Result<std::error_code>{errc} 静默成了"错误"，而调用方多半想要的是值；
-    // 去掉之后 Result(T) 与 Result(Error) 同为一次用户定义转换，构造是二义的，调用方
-    // 必须写明 T{code} 或 Error{code}。
+    // 例外：T 是能由这个枚举**隐式**转换得到的类类型（典型是
+    // Result<std::error_code>）时不提供它。否则 Result<std::error_code>{errc} 静默成了
+    // "错误"，而调用方多半想要的是值；去掉之后 Result(T) 与 Result(Error) 同为一次用户
+    // 定义转换，构造是二义的，调用方必须写明 T{code} 或 Error{code}。
     //
-    // 只看类类型：算术类型 T 也"能由"非作用域枚举构造（隐式转成整数），但那是语言的
-    // 整型提升，不是 T 声明了接受错误码。若按 is_constructible / is_convertible 一概
-    // 排除，Result<int> r = my::timed_out; 就会悄悄变成值 110。
+    // 只看隐式转换：T 只有 explicit T(Enum) 时，枚举本来就不能隐式变成 T，Result(T)
+    // 在这里不可行；若也让位，return Errc::gone; 从 Result<T> 返回错误就编不过了
+    // （codex2#4）。
+    //
+    // 只看类类型：算术类型 T 也能由非作用域枚举隐式转换（整型提升），但那不是 T 声明了
+    // 接受错误码。若不分类别一概让位，Result<int> r = my::timed_out; 就会悄悄变成
+    // 值 110。
     template <class Enum,
               class = typename std::enable_if<
                   std::is_error_code_enum<Enum>::value &&
                   not(std::is_class<T>::value &&
-                      std::is_constructible<T, Enum const&>::value)>::type>
+                      std::is_convertible<Enum const&, T>::value)>::type>
     Result(Enum const code) noexcept : Result{Error{code}} {}
 
     static Result stopped() noexcept { return Result{Stopped{}}; }

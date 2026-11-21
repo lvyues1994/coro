@@ -470,6 +470,37 @@ void anUnscopedErrorEnumStillMakesAnErrorForArithmeticValues() {
     CHECK(explicitValue.value() == 110);
 }
 
+// T 只能由错误码枚举显式构造：枚举不会隐式变成 T，return Errc::gone 照常返回错误
+// （codex2#4；877c738 曾让它编不过）。T 能由枚举隐式构造时仍然二义，见上面的
+// Result<std::error_code>。
+struct ExplicitFromErrc {
+    explicit ExplicitFromErrc(sample::Errc const from) noexcept : code{from} {}
+    sample::Errc code;
+};
+
+struct ImplicitFromErrc {
+    ImplicitFromErrc(sample::Errc const from) noexcept : code{from} {}
+    sample::Errc code;
+};
+
+co2::Result<ExplicitFromErrc> loadExplicit() { return sample::Errc::gone; }
+
+static_assert(std::is_convertible<sample::Errc, co2::Result<ExplicitFromErrc>>::value,
+              "an explicit-only T leaves the error_code enum constructor in place");
+static_assert(
+    not std::is_constructible<co2::Result<ImplicitFromErrc>, sample::Errc>::value,
+    "an implicitly constructible T still makes the enum ambiguous");
+
+void anErrorEnumMakesAnErrorWhenTIsOnlyExplicitlyConstructibleFromIt() {
+    auto const loaded = loadExplicit();
+    CHECK(loaded.hasError());
+    CHECK(loaded.error().code() == sample::Errc::gone);
+
+    co2::Result<ExplicitFromErrc> const asValue{
+        ExplicitFromErrc{sample::Errc::retry_later}};
+    CHECK(asValue.hasValue() && asValue.value().code == sample::Errc::retry_later);
+}
+
 void unitIsAnEmptyValue() {
     CHECK(co2::Unit{} == co2::Unit{});
     CHECK(not(co2::Unit{} != co2::Unit{}));
@@ -624,6 +655,7 @@ int main() {
     aResultHoldsMoveOnlyValuesAndVoid();
     aResultOfErrorCodeRequiresExplicitDisambiguationAndSupportsRvalueError();
     anUnscopedErrorEnumStillMakesAnErrorForArithmeticValues();
+    anErrorEnumMakesAnErrorWhenTIsOnlyExplicitlyConstructibleFromIt();
     unitIsAnEmptyValue();
     resultsAndOptionalsIgnoreAnOverloadedAddressOf();
     containersOfNonCopyableOptionalsAndResultsGrowByMoving();
