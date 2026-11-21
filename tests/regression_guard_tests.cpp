@@ -785,7 +785,7 @@ struct ThrowsWhenAsked {
 };
 #endif
 
-#if __cplusplus >= 201703L
+#if CO2_CPLUSPLUS >= 201703L
 // codex3#3：删除了移动构造、只能复制的 awaiter 也能交给 asResult（C++17 起纯右值直接
 // 初始化内层，搬进帧时用复制）。
 struct CopyOnlyAwaiter {
@@ -837,7 +837,7 @@ void awaitsKeepTheirGuarantees() {
     CHECK(launch.has_value() and launch->hasError());
 #endif
 
-#if __cplusplus >= 201703L
+#if CO2_CPLUSPLUS >= 201703L
     auto const copyOnly = co2::syncWait(co2::asResult(MakesACopyOnlyAwaiter{}));
     CHECK(copyOnly.has_value() and copyOnly->hasValue() and copyOnly->value() == 9);
 #endif
