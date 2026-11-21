@@ -2,12 +2,13 @@
 
 #include <atomic>
 
-// 停止期间停车线程检查退出条件的次数（codex2#8）。必须在包含 thread_pool.hpp 之前
-// 定义钩子；见 workSubmittedByARunningWorkerDuringShutdownStillRuns。
+// 停止期间停车线程做出决定（退出或继续停车）的次数（codex2#8、codex3#4）。必须在包含
+// thread_pool.hpp 之前定义钩子；见 workSubmittedByARunningWorkerDuringShutdownStillRuns。
 namespace testhook {
-std::atomic<unsigned> stopChecks{0U};
+std::atomic<unsigned> stopDecisions{0U};
 } // namespace testhook
-#define CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK() ::testhook::stopChecks.fetch_add(1U)
+#define CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK(exits)                                     \
+    (static_cast<void>(exits), ::testhook::stopDecisions.fetch_add(1U))
 
 #include <chrono>
 #include <condition_variable>
@@ -493,13 +494,15 @@ struct Watchdog {
 auto shutdownChild() CO2_BEG(co2::Task<int>, ()) { CO2_RETURN(7); }
 CO2_END
 
-// 父任务一直等到另一个（空闲的）工作线程在停止请求下检查过退出条件，才提交子任务。
-// 只有停车的线程会调用钩子，而本线程正在运行父任务，所以钩子一响，另一个线程就已经
-// 看到了停止请求：修复前它此刻已经退出，子任务无人执行，看门狗报挂起；修复后它继续
-// 停车，被子任务叫醒。不靠睡眠，也不受抢占影响（codex2#8）。
+// 父任务一直等到另一个（空闲的）工作线程在停止请求下**做出决定**，才提交子任务。只有
+// 停车的线程会调用钩子，而本线程正在运行父任务，所以钩子一响，另一个线程已经决定了
+// 去留：修复前（5c7905f）它决定的是退出，子任务无人执行，看门狗报挂起；修复后它决定
+// 继续停车，被子任务叫醒。钩子只在决定时调用，不在"刚看到 stopping"时调用——那时
+// 旧实现的线程还会回去搜索一遍队列，若恰好在父任务提交之后，测试就会在旧实现上通过
+// （codex3#4）。不靠睡眠，也不受调度影响。
 auto submitsAndBlocksDuringShutdown(co2::ThreadPool& pool, std::atomic<int>& joined)
     CO2_BEG(co2::Task<>, (pool, joined)) {
-    while (testhook::stopChecks.load() == 0U) std::this_thread::yield();
+    while (testhook::stopDecisions.load() == 0U) std::this_thread::yield();
     {
         auto handle = co2::spawn(pool, shutdownChild());
         auto result = handle.join(); // 阻塞本工作线程，等同池的子任务
@@ -512,7 +515,7 @@ CO2_END
 void workSubmittedByARunningWorkerDuringShutdownStillRuns() {
     Watchdog watchdog{10};
     std::atomic<int> joined{0};
-    testhook::stopChecks.store(0U); // 前面测试的线程池停止时也调用过钩子
+    testhook::stopDecisions.store(0U); // 前面测试的线程池停止时也调用过钩子
     {
         co2::ThreadPool pool{2U};
         {

@@ -13,11 +13,14 @@
 #include "co2/detail/ring_queue.hpp"
 #include "co2/scheduler.hpp"
 
-// 测试钩子（codex2#8）：线程池停止期间，停车的工作线程在 parkMutex 内检查退出条件的
-// 那一刻调用。默认为空；只有测试在包含本头文件之前定义它，用来确定性地等到"空闲线程
-// 已经看到停止请求"。不是公开接口。
+// 测试钩子（codex2#8，codex3#4）：线程池停止期间，停车的工作线程在 parkMutex 内**做出
+// 决定**的那一刻调用，实参 exits 为 true 表示它决定退出，false 表示它决定继续停车（在
+// 条件变量上睡下，直到被新工作叫醒或其余线程都停下）。只看到 stopping、还没有决定时
+// 不调用：那时它可能还会回去搜索一遍队列，测试据此放行就分不清新旧实现。
+// 默认展开为空语句、不求值实参，生成代码与没有钩子时相同；只有测试在包含本头文件之前
+// 定义它。不是公开接口。
 #ifndef CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK
-#define CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK() static_cast<void>(0)
+#define CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK(exits) static_cast<void>(0)
 #endif
 
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
@@ -411,14 +414,15 @@ struct ThreadPool final : Scheduler {
         // 向本池提交新工作（甚至阻塞等它，例如工作线程上的 JoinHandle::join()），先走的
         // 线程会让那份工作无人执行、析构永远等下去。析构反正要 join 那个运行中的线程，
         // 让其余线程陪到它停车为止不会让析构更慢。最后一个停车的线程叫醒其余线程一起退出。
-        if (stoppedAndEveryoneElseSettled()) {
+        if (stopping.load(std::memory_order_relaxed) && everyoneElseSettled()) {
+            CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK(true);
             counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
             ++exited;
             parkCv.notify_all();
             return false;
         }
         parkCv.wait(lock, [this] {
-            return pendingWakeups != 0U || stoppedAndEveryoneElseSettled();
+            return pendingWakeups != 0U || stopEndsTheWait();
         });
         if (pendingWakeups != 0U) {
             // 叫醒本线程的一方已经替它在 searching 里记了一份。
@@ -430,11 +434,14 @@ struct ThreadPool final : Scheduler {
         return true;
     }
 
-    // parkMutex 内调用：正在停止，而且其余线程都已停车或退出——调用者可以退出了。
-    bool stoppedAndEveryoneElseSettled() noexcept {
+    // 条件变量谓词的一部分，parkMutex 内调用。正在停止且其余线程都已停车或退出时结束
+    // 等待（醒来后经 park() 开头的检查退出）；正在停止但还有线程在运行时继续停车——
+    // 那个线程手里的协程可能还会向本池提交工作。
+    bool stopEndsTheWait() noexcept {
         if (not stopping.load(std::memory_order_relaxed)) return false;
-        CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK();
-        return everyoneElseSettled();
+        if (everyoneElseSettled()) return true;
+        CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK(false);
+        return false;
     }
 
     // parkMutex 内调用：除了调用者（已计入 idle）以外，每个线程不是停车就是已退出。
