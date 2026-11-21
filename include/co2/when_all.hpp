@@ -134,9 +134,9 @@ template <class T>
 void startWhenAllChild(WhenAllChild& child, WhenAllState& state, Task<T>& task,
                        std::size_t const index) {
     CO2_CONTRACT_CHECK(task);
-    child =
-        WhenAllChild{FrameHeader{&noopDestroy, &WhenAllChild::complete, false, false},
-                     &state, &task, &whenAllTaskState<T>, index};
+    child = WhenAllChild{
+        FrameHeader{&noopDestroy, &WhenAllChild::complete, FrameState::suspended}, &state,
+        &task, &whenAllTaskState<T>, index};
     TaskAccess::arm(task, child.handle(), state.source.get_token()).resume();
 }
 

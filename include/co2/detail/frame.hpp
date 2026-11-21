@@ -150,8 +150,9 @@ template <class Promise, class Params, class Body> struct FrameCore {
 
     // 一经调用 await_suspend，协程即视为挂起；另一线程可以在 await_suspend 返回前
     // 就 resume()。因此生成的代码在调用 await_suspend 之前就清掉 running。
-    void markSuspended() noexcept { prefix.header.running = false; }
-    void markRunning() noexcept { prefix.header.running = true; }
+    void markSuspended() noexcept { prefix.header.state = FrameState::suspended; }
+    void markRunning() noexcept { prefix.header.state = FrameState::running; }
+    void markDone() noexcept { prefix.header.state = FrameState::done; }
 
     // 初始挂起点之后的第一条语句：initial awaiter 的 await_resume()。标准在求值它之前
     // 就把 initial-await-resume-called 置真（[dcl.fct.def.coroutine]/5），所以它抛出的
@@ -195,11 +196,9 @@ template <class Promise, class Params, class Body> struct FrameCore {
             destroySelf();
             return nullptr;
         }
-        prefix.header.done = true;
-        markSuspended();
+        markDone();
         auto const outcome = suspendWith(awaiter, handle());
         if (not outcome.suspended) {
-            prefix.header.done = false;
             markRunning();
             awaiter.await_resume();
             destroySelf();
@@ -547,7 +546,7 @@ struct CoroutineFrame
         // 默认初始化：只构造 AwaitSlot，字节数组保持未初始化。
         auto* const frame = ::new (static_cast<void*>(storage)) CoroutineFrame;
         frame->storeAllocator(frameAllocator);
-        frame->core.prefix.header = FrameHeader{&destroy, &step, false, false};
+        frame->core.prefix.header = FrameHeader{&destroy, &step, FrameState::suspended};
         frame->core.suspendPoint = SuspendPoint{};
         frame->core.bodyAlive = false;
 
@@ -594,10 +593,8 @@ struct CoroutineFrame
             core.resetAwaiter();
             core.destroyBody();
             // unhandled_exception 再抛出时，协程停在 final suspend point。
-            core.prefix.header.done = true;
-            core.markSuspended();
+            core.markDone();
             core.promise().unhandled_exception();
-            core.prefix.header.done = false;
             core.markRunning();
             return core.awaitFinalSuspend();
         }

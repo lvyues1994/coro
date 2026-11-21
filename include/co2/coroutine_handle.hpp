@@ -18,15 +18,21 @@ template <class Promise = void> struct coroutine_handle;
 
 namespace detail {
 
-// 协程帧头。`step` 运行到下一个挂起点并返回对称转移目标（可能为空）；`destroy`
-// 销毁协程状态。`done` 表示停在 final suspend point；`running` 只用于契约诊断：
+// 协程帧的状态。`done` 表示停在 final suspend point；`running` 只用于契约诊断：
 // 恢复正在运行的协程、销毁正在运行的协程都是标准意义上的未定义行为，这里报告为
 // 契约违规。
+//
+// 三种状态合在一个字节里，"可以 resume"恰好是 0：resume() 每一跳的前置条件检查
+// 只是一次加载加一次与 0 的比较。原来是两个 bool，每跳两次加载两次比较。两者
+// 互斥——帧停在 final suspend point 时不在运行——所以合并不丢信息。
+enum class FrameState : unsigned char { suspended = 0, running = 1, done = 2 };
+
+// 协程帧头。`step` 运行到下一个挂起点并返回对称转移目标（可能为空）；`destroy`
+// 销毁协程状态。
 struct FrameHeader {
     void (*destroy)(FrameHeader*) noexcept;
     FrameHeader* (*step)(FrameHeader*);
-    bool done;
-    bool running;
+    FrameState state;
 };
 
 struct HandleAccess;
@@ -55,7 +61,7 @@ template <> struct coroutine_handle<void> {
     // 前置条件：句柄非空。
     bool done() const noexcept {
         CO2_CONTRACT_CHECK(frame != nullptr);
-        return frame->done;
+        return frame->state == detail::FrameState::done;
     }
 
     void operator()() const { resume(); }
@@ -65,19 +71,21 @@ template <> struct coroutine_handle<void> {
     // 转移目标与入口句柄适用同一条前置条件，所以在循环里逐跳检查：await_suspend 返回
     // 已经 done 或正在运行的协程是用户代码的未定义行为，这里把它报成契约违规，而不是
     // 在已经销毁局部的帧上重入状态机。noop_coroutine() 与手写的帧（syncWait、join、
-    // whenAll 的 child）done / running 恒为假，不会误报。
+    // whenAll 的 child）恒处于 suspended，不会误报。检查本身是一次加载加一次比较；
+    // reportContractViolation 是 [[noreturn]]，编译器已经把失败分支排到循环之外。
     void resume() const {
         CO2_CONTRACT_CHECK(frame != nullptr);
         auto* current = frame;
         while (current != nullptr) {
-            CO2_CONTRACT_CHECK(not current->done && not current->running);
+            CO2_CONTRACT_CHECK(current->state == detail::FrameState::suspended);
             current = current->step(current);
         }
     }
 
     // 前置条件：协程挂起（含停在 final suspend point）。
     void destroy() const noexcept {
-        CO2_CONTRACT_CHECK(frame != nullptr && not frame->running);
+        CO2_CONTRACT_CHECK(frame != nullptr &&
+                           frame->state != detail::FrameState::running);
         frame->destroy(frame);
     }
 
@@ -205,8 +213,8 @@ inline FrameHeader* noopStep(FrameHeader*) { return nullptr; }
 // resume() 无操作、destroy() 无操作、done() 恒假。await_suspend 返回它等价于
 // "挂起并把控制交回 resumer"。
 inline coroutine_handle<> noop_coroutine() noexcept {
-    static detail::FrameHeader noop{&detail::noopDestroy, &detail::noopStep, false,
-                                    false};
+    static detail::FrameHeader noop{&detail::noopDestroy, &detail::noopStep,
+                                    detail::FrameState::suspended};
     return coroutine_handle<>::from_address(&noop);
 }
 

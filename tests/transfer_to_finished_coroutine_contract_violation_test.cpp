@@ -13,7 +13,7 @@ std::atomic<bool> atExpectedFailurePoint{};
 void contractViolationHandler(co2::ContractViolation const& violation) {
     auto const expected = atExpectedFailurePoint.load(std::memory_order_acquire) &&
                           std::strstr(violation.file, "coroutine_handle.hpp") != nullptr &&
-                          std::strstr(violation.condition, "current->done") != nullptr;
+                          std::strstr(violation.condition, "current->state") != nullptr;
     std::_Exit(expected ? 86 : 87);
 }
 

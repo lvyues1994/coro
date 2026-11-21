@@ -43,7 +43,7 @@ struct JoinCompletion {
     JoinState* state;
 
     explicit JoinCompletion(JoinState& state_) noexcept
-        : header{&noopDestroy, &complete, false, false}, state{&state_} {}
+        : header{&noopDestroy, &complete, FrameState::suspended}, state{&state_} {}
 
     coroutine_handle<> handle() noexcept {
         return coroutine_handle<>::from_address(&header);

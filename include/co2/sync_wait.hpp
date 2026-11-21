@@ -41,7 +41,7 @@ struct SyncWaitCompletion {
     SyncWaitState* state;
 
     explicit SyncWaitCompletion(SyncWaitState& state_) noexcept
-        : header{&noopDestroy, &complete, false, false}, state{&state_} {}
+        : header{&noopDestroy, &complete, FrameState::suspended}, state{&state_} {}
 
     coroutine_handle<> handle() noexcept {
         return coroutine_handle<>::from_address(&header);

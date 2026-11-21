@@ -44,7 +44,7 @@ C++14 没有语言级协程。co2 用宏生成的 switch 状态机模拟挂起�
 一个协程一次分配，帧是标准布局对象（`detail::CoroutineFrame`）：
 
 ```
-FrameHeader { destroy, step, done, running }   ← 句柄指向这里（偏移 0）
+FrameHeader { destroy, step, state }          ← 句柄指向这里（偏移 0）
 Promise                                        ← 紧随其后（FramePrefix，固定偏移）
 参数副本（_co2_capture_pack）
 局部（_co2_body）
@@ -103,8 +103,10 @@ promise 不受影响。
 
 ### 销毁契约（标准规则）
 
-- 帧只能在挂起时销毁；恢复正在运行的协程、销毁正在运行的协程是契约违规（帧头的
-  `running` 位只服务于这条诊断）。
+- 帧只能在挂起时销毁；恢复正在运行的协程、销毁正在运行的协程是契约违规（帧头
+  `state` 的 `running` 状态只服务于这条诊断）。`state` 是一个字节，挂起 = 0、运行中、
+  停在 final suspend point（done）三选一，所以 `resume()` 对每个转移目标的检查只是一次
+  加载加一次与 0 的比较。
 - **挂起在某个操作上的协程不能销毁**：操作持有它的句柄，会在完成时恢复它。取消是
   协作式的（`stop_token`）——请求停止 → 操作提前完成 → 协程走到 final suspend → 拥有者
   销毁。`Task` 把"已启动且未完成时析构"报告为契约违规；`Generator` 体内没有外部操作，
@@ -224,7 +226,7 @@ token 的基准：240 → 20 ns/await）。等待者不是 co2 自己的 promise
 ## 线程模型
 
 - 帧内没有同步。同一协程任一时刻只在一个线程上运行；`await_suspend` 交出句柄之后
-  另一线程即可恢复它（生成的代码在调用 `await_suspend` 之前就清掉 `running`）。
+  另一线程即可恢复它（生成的代码在调用 `await_suspend` 之前就把 `state` 设回挂起）。
 - 跨线程可见性由传递句柄的机制负责：`ThreadPool` 本地队列的 release 存储 / acquire
   读取、全局队列的互斥锁、`JoinState`/`SyncWaitState` 的互斥锁。
 - 同步 Task 链、生成器、异步生成器全程单线程，不付任何并发代价。

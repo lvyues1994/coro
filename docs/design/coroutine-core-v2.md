@@ -396,7 +396,7 @@ Return startCoroutine(Body body, Allocator allocator) {
 
 ```text
 +---------------------------------------------+ <- coroutine_handle::address()
-| FrameHeader { destroy, step, done, running }|   标准布局前缀
+| FrameHeader { destroy, step, state }        |   标准布局前缀
 | Promise                                     |
 +---------------------------------------------+
 | Params { 参数副本... }                        |   宏生成
@@ -704,10 +704,10 @@ C++20 构建下，`compat/cpp20.hpp` 提供：把接受 `std::coroutine_handle<>
 两个独立对象，Body 以引用成员访问参数（每个参数 8 字节），换来与标准完全一致的
 构造/析构顺序（参数副本 → promise → 局部；局部 → promise → 参数副本）。参数副本由
 `CO2_BEG` 生成的工厂（按引用捕获函数参数的 lambda）在帧分配之后直接构造在帧里，
-by-value 参数与标准一样恰好移动一次。帧头多一个
-`running` 标志，用来把"恢复正在运行的协程"、"销毁正在运行的协程"这两类未定义行为
-报告为契约违规；它在调用 `await_suspend` 之前就被清掉，因此不会误判标准允许的
-"另一线程在 `await_suspend` 返回前 resume"。
+by-value 参数与标准一样恰好移动一次。帧头的
+`state` 除了 done 还有 `running` 状态，用来把"恢复正在运行的协程"、"销毁正在运行的
+协程"这两类未定义行为报告为契约违规；它在调用 `await_suspend` 之前就被设回挂起，
+因此不会误判标准允许的"另一线程在 `await_suspend` 返回前 resume"。
 
 验证：
 
