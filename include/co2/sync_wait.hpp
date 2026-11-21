@@ -96,14 +96,10 @@ namespace detail {
 template <class T> struct IsTask : std::false_type {};
 template <class T> struct IsTask<Task<T>> : std::true_type {};
 
-template <class T> struct DecayNonVoid {
-    using type = typename std::decay<T>::type;
-};
-template <> struct DecayNonVoid<void> { using type = void; };
-
-// awaitable 的 await_resume() 类型（非 void 时做 decay；不经过任何 await_transform）。
+// awaitable 的 await_resume() 类型（非 void 时做 decay、拒绝数组引用，见 AwaitedValue；
+// 不经过任何 await_transform）。
 template <class Awaitable>
-using AwaitResultOf = typename DecayNonVoid<
+using AwaitResultOf = typename AwaitedValue<
     decltype(std::declval<AwaiterOf<Awaitable>&>().await_resume())>::type;
 
 // 把任意 awaitable 包成 Task：syncWait(whenAll(...)) 这类用法多一个帧。左值 awaitable

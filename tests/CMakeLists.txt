@@ -131,7 +131,9 @@ set(co2_compile_fail_test_sources
     await_inside_switch_compile_fail_test.cpp
     member_macro_outside_member_function_compile_fail_test.cpp
     has_exceptions_override_compile_fail_test.cpp
-    generator_const_rvalue_of_move_only_compile_fail_test.cpp)
+    generator_const_rvalue_of_move_only_compile_fail_test.cpp
+    sync_wait_array_result_compile_fail_test.cpp
+    as_result_array_result_compile_fail_test.cpp)
 
 foreach(co2_test_source IN LISTS co2_compile_fail_test_sources)
     co2_test_target_name("${co2_test_source}" co2_test_target)

@@ -27,7 +27,7 @@ namespace co2 {
 namespace detail {
 
 template <class Awaited> struct AsResultType {
-    using type = Result<typename std::decay<Awaited>::type>;
+    using type = Result<typename AwaitedValue<Awaited>::type>; // 拒绝数组引用
 };
 template <> struct AsResultType<void> { using type = Result<void>; };
 

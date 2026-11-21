@@ -125,6 +125,19 @@ template <class Awaitable>
 using AwaiterOf =
     typename AwaiterStorage<decltype(getAwaiter(std::declval<Awaitable>()))>::type;
 
+// 按值交出 await_resume() 结果的地方（syncWait、asResult）用的值类型：decay，但拒绝
+// 内置数组的引用。decay 会把数组引用变成指向 awaiter 成员的指针，而 awaiter 在结果
+// 交出之前就析构了（syncWait 在返回前、asResult 在 await_resume 之后），指针必然悬空。
+// 数组也不能按值放进 optional / Result，所以编译期拒绝，而不是悄悄换成 std::array。
+template <class Awaited> struct AwaitedValue {
+    static_assert(not std::is_array<typename std::remove_reference<Awaited>::type>::value,
+                  "co2: await_resume() returns a reference to a built-in array; "
+                  "syncWait / asResult would hand out a pointer into the awaiter, which "
+                  "is destroyed before the result is used. Return a std::array instead");
+    using type = typename std::decay<Awaited>::type;
+};
+template <> struct AwaitedValue<void> { using type = void; };
+
 // ---- await_transform ----
 
 template <class Promise, class Awaitable>
