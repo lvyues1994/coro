@@ -11,6 +11,7 @@
 #include "co2/as_result.hpp"
 #include "co2/config.hpp"
 #include "co2/coroutine.hpp"
+#include "co2/dsl.hpp"
 #include "co2/sync_wait.hpp"
 
 namespace {
@@ -91,9 +92,82 @@ void aThrowingLaunchTemporaryStillDestroysTheInnerAwaiter() {
     CHECK(destroyed == constructed);
 }
 
+// ---- codex4#5：初始 / 最终挂起点的临时对象活到第一次 await_ready ----
+//
+// 与显式的 co_await 一样，initial_suspend() / final_suspend() 返回的临时对象要活到问完
+// 就绪。这里的 awaiter 借用那个临时对象：它还活着就"已就绪"。原生 C++20 两处都不挂起。
+
+namespace implicit_suspend {
+
+int alive = 0;
+int suspends = 0;
+
+struct Guard {
+    Guard() noexcept { ++alive; }
+    Guard(Guard const&) noexcept { ++alive; }
+    Guard& operator=(Guard const&) = delete;
+    ~Guard() { --alive; }
+};
+
+struct ReadyWhileGuarded {
+    bool await_ready() const noexcept { return alive > 0; }
+    // 万一问就绪时临时对象已经没了：记一次，不挂起，免得帧留在挂起点上。
+    bool await_suspend(co2::coroutine_handle<>) const noexcept {
+        ++suspends;
+        return false;
+    }
+    void await_resume() const noexcept {}
+};
+
+struct Guarded {
+    ReadyWhileGuarded operator_co_await() const noexcept { return {}; }
+    Guard guard;
+};
+
+struct NeverSuspend {
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept {}
+};
+
+template <class Initial, class Final> struct Fire {
+    struct promise_type {
+        Fire get_return_object() noexcept { return {}; }
+        Initial initial_suspend() noexcept { return {}; }
+        Final final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+template <class Initial, class Final>
+auto fire(int& ran) CO2_BEG((Fire<Initial, Final>), (ran)) {
+    ++ran;
+    CO2_RETURN();
+}
+CO2_END
+
+template <class Initial, class Final> void runsWithoutSuspending() {
+    suspends = 0;
+    auto ran = 0;
+    fire<Initial, Final>(ran);
+    CHECK(ran == 1);
+    CHECK(suspends == 0);
+    CHECK(alive == 0);
+}
+
+} // namespace implicit_suspend
+
+void implicitSuspendTemporariesLiveUntilTheFirstAwaitReady() {
+    using namespace implicit_suspend;
+    runsWithoutSuspending<Guarded, NeverSuspend>();
+    runsWithoutSuspending<NeverSuspend, Guarded>();
+}
+
 } // namespace
 
 int main() {
     aThrowingLaunchTemporaryStillDestroysTheInnerAwaiter();
+    implicitSuspendTemporariesLiveUntilTheFirstAwaitReady();
     std::cout << "regression guard tests passed\n";
 }

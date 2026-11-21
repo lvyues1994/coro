@@ -188,19 +188,24 @@ template <class Promise, class Params, class Body> struct FrameCore {
     // enterFinalSuspend：第二次 destroyBody() 在运行时是空操作，但 GCC 14 -O2/-O3 证明
     // 不了 bodyAlive 已经是 false（中间夹着 promise 的入口调用），于是把"对已结束生命
     // 期的局部再跑一遍析构"当成可能路径，报 -Wmaybe-uninitialized，-Werror 下构建失败。
+    //
+    // 构造 awaiter 与第一次 await_ready() 写在同一个完整表达式里，与 CO2_AWAIT 的展开相同
+    // （codex4#5）：final_suspend() 返回的临时对象（以及取 awaiter 时产生的临时对象）活到
+    // await_ready() 之后。awaiter 若借用了它们，问就绪时它们还在。
     FrameHeader* awaitFinalSuspend() noexcept {
-        auto& awaiter = slot.template emplace<FinalAwaiter>(
-            ::co2::detail::getAwaiter(promise().final_suspend()));
-        if (awaiter.await_ready()) {
-            awaiter.await_resume();
+        FinalAwaiter* awaiter;
+        if ((awaiter = std::addressof(slot.template emplace<FinalAwaiter>(
+                 ::co2::detail::getAwaiter(promise().final_suspend()))))
+                ->await_ready()) {
+            awaiter->await_resume();
             destroySelf();
             return nullptr;
         }
         markDone();
-        auto const outcome = suspendWith(awaiter, handle());
+        auto const outcome = suspendWith(*awaiter, handle());
         if (not outcome.suspended) {
             markRunning();
-            awaiter.await_resume();
+            awaiter->await_resume();
             destroySelf();
             return nullptr;
         }
@@ -670,15 +675,19 @@ Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise&
     } guard{&core.prefix.header};
 
     auto returned = promise.get_return_object();
-    auto& initial = core.slot.template emplace<typename Core::InitialAwaiter>(
-        ::co2::detail::getAwaiter(promise.initial_suspend()));
-    if (initial.await_ready()) {
+    // 与 awaitFinalSuspend 相同，构造 awaiter 与第一次 await_ready() 在同一个完整表达式
+    // 里，initial_suspend() 返回的临时对象活到问完就绪（codex4#5）。
+    using InitialAwaiter = typename Core::InitialAwaiter;
+    InitialAwaiter* initial;
+    if ((initial = std::addressof(core.slot.template emplace<InitialAwaiter>(
+             ::co2::detail::getAwaiter(promise.initial_suspend()))))
+            ->await_ready()) {
         guard.header = nullptr;
         core.handle()
             .resume(); // 不挂起：直接进入 case 0（await_resume 之后是用户代码）
         return Return(std::move(returned));
     }
-    auto const outcome = suspendWith(initial, core.handle());
+    auto const outcome = suspendWith(*initial, core.handle());
     guard.header = nullptr;
     if (not outcome.suspended) {
         core.handle().resume();
