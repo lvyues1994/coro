@@ -1410,25 +1410,26 @@ void coReturnDestroysEveryLocalBeforeFinalSuspend() {
 // ---------------------------------------------------------------------------
 // await 表达式里的临时对象（设计稿 D10）：标准让它们活到 await_resume 之后；co2 只把
 // awaiter 放进帧，其余临时对象在 if 条件结束时析构——但至少要活过构造 awaiter 与第一次
-// await_ready。awaiter 借用一个临时对象，记下 await_ready 时它是否还活着（codex2#1）。
+// await_ready（codex2#1）。
+//
+// 只记事件、比较先后，不读临时对象本身（codex3#6）：若析构又提前到 await_ready 之前，
+// 在 await_ready 里读它就是读已经析构的对象，测试自身成了未定义行为。
 
 std::vector<std::string> temporaryEvents;
 
-struct BorrowedTemporary {
-    bool alive = true;
-    ~BorrowedTemporary() {
-        alive = false;
-        temporaryEvents.emplace_back("~temporary");
-    }
+struct TemporaryInTheAwaitExpression {
+    TemporaryInTheAwaitExpression() = default;
+    TemporaryInTheAwaitExpression(TemporaryInTheAwaitExpression const&) = delete;
+    TemporaryInTheAwaitExpression&
+    operator=(TemporaryInTheAwaitExpression const&) = delete;
+    ~TemporaryInTheAwaitExpression() { temporaryEvents.emplace_back("~temporary"); }
 };
 
-struct BorrowingAwaiter {
-    BorrowedTemporary const* borrowed;
+struct LoggingAwaiter {
     bool ready;
 
     bool await_ready() const {
-        temporaryEvents.emplace_back(borrowed->alive ? "await_ready: alive"
-                                                     : "await_ready: destroyed");
+        temporaryEvents.emplace_back("await_ready");
         return ready;
     }
     bool await_suspend(co2::coroutine_handle<>) const noexcept { return false; }
@@ -1438,12 +1439,13 @@ struct BorrowingAwaiter {
     }
 };
 
-BorrowingAwaiter borrowTemporary(BorrowedTemporary const& temporary, bool const ready) {
-    return BorrowingAwaiter{&temporary, ready};
+LoggingAwaiter awaiterWithATemporary(TemporaryInTheAwaitExpression const&,
+                                     bool const ready) {
+    return LoggingAwaiter{ready};
 }
 
 auto awaitsWithATemporary(bool ready) CO2_BEG(co2::Task<int>, (ready), int value = 0;) {
-    CO2_AWAIT_SET(value, borrowTemporary(BorrowedTemporary{}, ready));
+    CO2_AWAIT_SET(value, awaiterWithATemporary(TemporaryInTheAwaitExpression{}, ready));
     CO2_RETURN(value);
 }
 CO2_END
@@ -1452,7 +1454,7 @@ void temporariesInTheAwaitExpressionOutliveAwaitReady() {
     for (auto const ready : {true, false}) {
         temporaryEvents.clear();
         CHECK(*co2::syncWait(awaitsWithATemporary(ready)) == 1);
-        std::vector<std::string> const expected{"await_ready: alive", "~temporary",
+        std::vector<std::string> const expected{"await_ready", "~temporary",
                                                 "await_resume"};
         CHECK(temporaryEvents == expected);
     }
