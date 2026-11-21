@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -16,6 +17,7 @@
 #include "co2/async_generator.hpp"
 #include "co2/coroutine.hpp"
 #include "co2/generator.hpp"
+#include "co2/sync_wait.hpp"
 #include "co2/task.hpp"
 #include "trace.hpp"
 
@@ -1406,6 +1408,57 @@ void coReturnDestroysEveryLocalBeforeFinalSuspend() {
 }
 
 // ---------------------------------------------------------------------------
+// await 表达式里的临时对象（设计稿 D10）：标准让它们活到 await_resume 之后；co2 只把
+// awaiter 放进帧，其余临时对象在 if 条件结束时析构——但至少要活过构造 awaiter 与第一次
+// await_ready。awaiter 借用一个临时对象，记下 await_ready 时它是否还活着（codex2#1）。
+
+std::vector<std::string> temporaryEvents;
+
+struct BorrowedTemporary {
+    bool alive = true;
+    ~BorrowedTemporary() {
+        alive = false;
+        temporaryEvents.emplace_back("~temporary");
+    }
+};
+
+struct BorrowingAwaiter {
+    BorrowedTemporary const* borrowed;
+    bool ready;
+
+    bool await_ready() const {
+        temporaryEvents.emplace_back(borrowed->alive ? "await_ready: alive"
+                                                     : "await_ready: destroyed");
+        return ready;
+    }
+    bool await_suspend(co2::coroutine_handle<>) const noexcept { return false; }
+    int await_resume() const {
+        temporaryEvents.emplace_back("await_resume");
+        return 1;
+    }
+};
+
+BorrowingAwaiter borrowTemporary(BorrowedTemporary const& temporary, bool const ready) {
+    return BorrowingAwaiter{&temporary, ready};
+}
+
+auto awaitsWithATemporary(bool ready) CO2_BEG(co2::Task<int>, (ready), int value = 0;) {
+    CO2_AWAIT_SET(value, borrowTemporary(BorrowedTemporary{}, ready));
+    CO2_RETURN(value);
+}
+CO2_END
+
+void temporariesInTheAwaitExpressionOutliveAwaitReady() {
+    for (auto const ready : {true, false}) {
+        temporaryEvents.clear();
+        CHECK(*co2::syncWait(awaitsWithATemporary(ready)) == 1);
+        std::vector<std::string> const expected{"await_ready: alive", "~temporary",
+                                                "await_resume"};
+        CHECK(temporaryEvents == expected);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // promise 的两种存放方式（见 coroutine_handle.hpp 的 PromiseStorage）：标准布局的
 // promise 是 union 成员，按名字访问；其余的放在字节数组里、经 launder 取回。两条路径
 // 上 promise 都由帧构造与销毁，句柄与 promise 互相换算得到的是同一个对象。
@@ -1549,4 +1602,5 @@ int main() {
     localsAndReferenceParametersSurviveSuspension();
     coReturnDestroysEveryLocalBeforeFinalSuspend();
     promisesOfEitherLayoutLiveInTheFrame();
+    temporariesInTheAwaitExpressionOutliveAwaitReady();
 }

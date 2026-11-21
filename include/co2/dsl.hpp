@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -206,6 +207,11 @@
 // 是怎么结束的；出错或已停止就此结束协程，不调用 await_resume()，见
 // FrameCore::finishUnlessValue。
 //
+// 构造 awaiter 与第一次 await_ready 必须在同一个完整表达式（if 的条件）里：表达式里的
+// 其余临时对象（awaiter 可能借用它们）活到 await_ready 之后才析构（与 cb51fc2 一致），
+// 见设计稿 D10。awaiter 的地址顺手记进 _co2_awaiter——placement new 给出的指针，
+// await_suspend 直接用它，不再 launder。
+//
 // 不挂起（await_ready 为真，或 await_suspend 返回 false）时控制流顺着走进 case 标签：
 // 这是有意的贯穿，标注出来，见 config.hpp 的 CO2_DETAIL_FALLTHROUGH。
 #define CO2_DETAIL_AWAIT_IMPL(awaiter_type, resume, awaitable_expression, unique)      \
@@ -213,13 +219,14 @@
         using _co2_awaiter_type = CO2_DETAIL_PP_REMOVE_PARENS_I awaiter_type;          \
         _co2_context.suspendPoint = CO2_DETAIL_SUSPEND_POINT(unique);                  \
         {                                                                              \
-            auto& _co2_awaiter =                                                       \
-                _co2_context.template emplaceAwaiter<_co2_awaiter_type>(               \
-                    ::co2::detail::getAwaiter(awaitable_expression));                  \
-            if (not _co2_awaiter.await_ready()) {                                      \
+            _co2_awaiter_type* _co2_awaiter;                                           \
+            if (not(_co2_awaiter = ::std::addressof(                                   \
+                        _co2_context.template emplaceAwaiter<_co2_awaiter_type>(       \
+                            ::co2::detail::getAwaiter(awaitable_expression))))         \
+                       ->await_ready()) {                                              \
                 _co2_context.markSuspended();                                          \
                 auto const _co2_outcome =                                              \
-                    ::co2::detail::suspendWith(_co2_awaiter, _co2_context.handle());   \
+                    ::co2::detail::suspendWith(*_co2_awaiter, _co2_context.handle());  \
                 if (_co2_outcome.suspended) return _co2_outcome.next;                  \
                 _co2_context.markRunning();                                            \
             }                                                                          \
