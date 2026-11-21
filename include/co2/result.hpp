@@ -36,9 +36,16 @@ template <class T> struct Result {
     using value_type = T;
 
     // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。
+    //
+    // 放进值的三个构造函数都先委托给"已停止"，再在函数体里构造值，state 与 placement new
+    // 写在同一个完整表达式里（codex5#5）：T 的移动 / 复制构造函数若带默认实参，那个临时
+    // 对象在值构造好之后才析构。它抛出时委托的构造函数已经完成，析构函数照常运行，state
+    // 已是 value，值被销毁；不委托时构造函数异常退出，析构函数不运行，值漏了。
     Result(T value) noexcept(std::is_nothrow_move_constructible<T>::value)
-        : state{State::value} {
-        ::new (static_cast<void*>(std::addressof(storage.value))) T(std::move(value));
+        : Result{Stopped{}} {
+        state = (static_cast<void>(::new (static_cast<void*>(
+                     std::addressof(storage.value))) T(std::move(value))),
+                 State::value);
     }
 
     Result(Error error) noexcept : state{State::error} {
@@ -81,36 +88,42 @@ template <class T> struct Result {
     // T 不可复制时这不是复制构造函数，Result 也就不可复制（见 CopyFrom）；按值的赋值
     // 运算符随之只接受右值。
     Result(detail::CopyFrom<Result, std::is_copy_constructible<T>::value> const& other)
-        : state{other.state} {
-        if (state == State::value)
-            ::new (static_cast<void*>(std::addressof(storage.value)))
-                T(other.storage.value);
-        else if (state == State::error)
-            ::new (static_cast<void*>(std::addressof(storage.error)))
-                Error{other.storage.error};
+        : Result{Stopped{}} {
+        if (other.state == State::value)
+            state = (static_cast<void>(::new (static_cast<void*>(
+                         std::addressof(storage.value))) T(other.storage.value)),
+                     State::value);
+        else if (other.state == State::error)
+            state = (static_cast<void>(::new (static_cast<void*>(
+                         std::addressof(storage.error))) Error{other.storage.error}),
+                     State::error);
     }
 
     Result(Result&& other) noexcept(std::is_nothrow_move_constructible<T>::value)
-        : state{other.state} {
-        if (state == State::value)
-            ::new (static_cast<void*>(std::addressof(storage.value)))
-                T(std::move(other.storage.value));
-        else if (state == State::error)
-            ::new (static_cast<void*>(std::addressof(storage.error)))
-                Error{std::move(other.storage.error)};
+        : Result{Stopped{}} {
+        if (other.state == State::value)
+            state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
+                         storage.value))) T(std::move(other.storage.value))),
+                     State::value);
+        else if (other.state == State::error)
+            state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
+                         storage.error))) Error{std::move(other.storage.error)}),
+                     State::error);
     }
 
-    // 先销毁再构造。T 的移动构造抛出时本对象变为已停止，而不是留下一个半死的值。
+    // 先销毁再构造。T 的移动构造抛出时本对象变为已停止，而不是留下一个半死的值。state
+    // 与 placement new 在同一个完整表达式里置位，理由同构造函数（codex5#5）。
     Result& operator=(Result other) noexcept(std::is_nothrow_move_constructible<T>::value) {
         destroy();
         state = State::stopped;
         if (other.state == State::value)
-            ::new (static_cast<void*>(std::addressof(storage.value)))
-                T(std::move(other.storage.value));
+            state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
+                         storage.value))) T(std::move(other.storage.value))),
+                     State::value);
         else if (other.state == State::error)
-            ::new (static_cast<void*>(std::addressof(storage.error)))
-                Error{std::move(other.storage.error)};
-        state = other.state;
+            state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
+                         storage.error))) Error{std::move(other.storage.error)}),
+                     State::error);
         return *this;
     }
 

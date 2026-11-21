@@ -427,24 +427,21 @@ void aThrowingConversionTemporaryLeavesTheValueOwned() {
 namespace default_argument {
 
 int live = 0;
-bool extraThrows = false;
+int extraThrows = 0; // 第几个析构的 Extra 抛出（0 = 不抛）
 
 struct Extra {
     Extra() noexcept {}
     Extra(Extra const&) noexcept = default;
     Extra& operator=(Extra const&) = delete;
     ~Extra() noexcept(false) {
-        if (extraThrows) {
-            extraThrows = false;
-            throw 43;
-        }
+        if (extraThrows != 0 and --extraThrows == 0) throw 43;
     }
 };
 
 struct Tracked {
     Tracked() noexcept { ++live; }
-    Tracked(Tracked const&, Extra = Extra{}) noexcept { ++live; }
-    Tracked(Tracked&&, Extra = Extra{}) noexcept { ++live; }
+    Tracked(Tracked const&, Extra = {}) noexcept { ++live; }
+    Tracked(Tracked&&, Extra = {}) noexcept { ++live; }
     Tracked& operator=(Tracked const&) = delete;
     ~Tracked() { --live; }
 };
@@ -463,7 +460,7 @@ template <class Action> int thrownBy(Action action) {
 // operator_co_await 交出的右值移动构造它，这时 Extra 才抛出。
 template <std::size_t Size, std::size_t Align> struct alignas(Align) TrackedAwaiter {
     TrackedAwaiter() noexcept { ++live; }
-    TrackedAwaiter(TrackedAwaiter&&, Extra = Extra{}) noexcept { ++live; }
+    TrackedAwaiter(TrackedAwaiter&&, Extra = {}) noexcept { ++live; }
     TrackedAwaiter& operator=(TrackedAwaiter const&) = delete;
     ~TrackedAwaiter() { --live; }
     bool await_ready() const noexcept { return true; }
@@ -474,7 +471,7 @@ template <std::size_t Size, std::size_t Align> struct alignas(Align) TrackedAwai
 
 template <class Awaiter> struct ArmsWhenAwaited {
     Awaiter&& operator_co_await() && noexcept {
-        extraThrows = true;
+        extraThrows = 1;
         return std::move(awaiter);
     }
     Awaiter awaiter;
@@ -512,13 +509,43 @@ void aThrowingTemporaryAfterConstructionLeavesNothingBehind() {
     {
         co2::optional<Tracked> source{Tracked{}};
         CHECK(thrownBy([&] {
-                  extraThrows = true;
+                  extraThrows = 1;
                   co2::optional<Tracked> const copy{source};
               }) == 43);
         CHECK(thrownBy([&] {
-                  extraThrows = true;
+                  extraThrows = 1;
                   co2::optional<Tracked> const moved{std::move(source)};
               }) == 43);
+    }
+    CHECK(live == 0);
+
+    // codex5#5：Result 的值构造、复制、移动构造与赋值。
+    live = 0;
+    {
+        Tracked value;
+        // 形参的复制带的 Extra 在调用方的完整表达式末尾才析构，先析构的是函数体里移入
+        // 存储的那个：抛出的是它。
+        CHECK(thrownBy([&] {
+                  extraThrows = 1;
+                  co2::Result<Tracked> const result{value};
+              }) == 43);
+        co2::Result<Tracked> source{value};
+        CHECK(thrownBy([&] {
+                  extraThrows = 1;
+                  co2::Result<Tracked> const copy{source};
+              }) == 43);
+        CHECK(thrownBy([&] {
+                  extraThrows = 1;
+                  co2::Result<Tracked> const moved{std::move(source)};
+              }) == 43);
+        auto target = co2::Result<Tracked>::stopped();
+        CHECK(thrownBy([&] {
+                  co2::Result<Tracked> other{value};
+                  // 第 1 个 Extra 在形参 other 的移动构造函数里，第 2 个在赋值的函数体里。
+                  extraThrows = 2;
+                  target = std::move(other);
+              }) == 43);
+        CHECK(target.hasValue());
     }
     CHECK(live == 0);
 
