@@ -453,6 +453,70 @@ void aWorkerBlockedOnItsOwnQueuedWorkIsRescuedByAnother() {
         CHECK(co2::spawn(pool, blocksOnItsChild(pool, round)).join() == round * 2);
 }
 
+// 析构期间仍在运行的工作线程向本池提交子任务并阻塞等它（codex#3）：其余线程不能
+// 先退出，否则子任务无人执行，析构永远等下去。看门狗超时即判定卡死。
+struct Watchdog {
+    explicit Watchdog(int const seconds)
+        : thread{[this, seconds] {
+              std::unique_lock<std::mutex> lock{mutex};
+              if (not changed.wait_for(lock, std::chrono::seconds{seconds},
+                                       [this] { return finished; })) {
+                  std::cerr << "watchdog: the pool hung during shutdown\n";
+                  std::_Exit(EXIT_FAILURE);
+              }
+          }} {}
+    Watchdog(Watchdog const&) = delete;
+    Watchdog& operator=(Watchdog const&) = delete;
+    ~Watchdog() {
+        {
+            std::lock_guard<std::mutex> lock{mutex};
+            finished = true;
+        }
+        changed.notify_all();
+        thread.join();
+    }
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool finished{};
+    std::thread thread;
+};
+
+auto shutdownChild() CO2_BEG(co2::Task<int>, ()) { CO2_RETURN(7); }
+CO2_END
+
+auto submitsAndBlocksDuringShutdown(co2::ThreadPool& pool,
+                                    std::atomic<bool>& destructorStarted,
+                                    std::atomic<int>& joined)
+    CO2_BEG(co2::Task<>, (pool, destructorStarted, joined)) {
+    while (not destructorStarted.load()) std::this_thread::yield();
+    // 给空闲的线程时间在停止请求下退出（修复前它此时已经走了）。
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    {
+        auto handle = co2::spawn(pool, shutdownChild());
+        auto result = handle.join(); // 阻塞本工作线程，等同池的子任务
+        CHECK(result.has_value() && *result == 7);
+        joined.store(1);
+    }
+}
+CO2_END
+
+void workSubmittedByARunningWorkerDuringShutdownStillRuns() {
+    Watchdog watchdog{10};
+    std::atomic<bool> destructorStarted{false};
+    std::atomic<int> joined{0};
+    {
+        co2::ThreadPool pool{2U};
+        {
+            // 句柄立即丢弃：父任务在池里继续跑，析构负责等它。
+            auto handle = co2::spawn(pool, submitsAndBlocksDuringShutdown(
+                                               pool, destructorStarted, joined));
+        }
+        destructorStarted.store(true);
+    } // ~ThreadPool
+    CHECK(joined.load() == 1);
+}
+
 } // namespace
 
 int main() {
@@ -473,5 +537,6 @@ int main() {
     schedulingFromAnotherPoolsWorkerGoesThroughTheGlobalQueue();
     reschedulingOnAWorkerYieldsToEarlierLocalWork();
     manyConcurrentHoppersFinishWithoutLosingWakeups();
+    workSubmittedByARunningWorkerDuringShutdownStillRuns();
     return 0;
 }

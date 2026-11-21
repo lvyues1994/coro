@@ -58,7 +58,8 @@
 //   用例扫描提交时机来覆盖它）。
 //
 // 销毁：析构函数请求停止并 join；工作线程把已排队的工作全部跑完才退出（跑的过程中
-// 新排入的也算）。析构期间从外部线程再 schedule 是使用者的错误。
+// 新排入的也算）。只要还有工作线程在运行，其余线程就不退出：运行中的协程可能向本池
+// 提交新工作并阻塞等它。析构期间从外部线程再 schedule 是使用者的错误。
 
 namespace co2 {
 namespace detail {
@@ -218,6 +219,8 @@ struct ThreadPool final : Scheduler {
         for (auto& worker : workers) {
             auto* const target = worker.get();
             target->thread = std::thread{[this, target] { workerMain(*target); }};
+            std::lock_guard<std::mutex> lock{parkMutex};
+            ++launched; // 起到一半失败时，没起来的线程不算在"都停车了"的人数里
         }
         guard.pool = nullptr;
     }
@@ -397,12 +400,19 @@ struct ThreadPool final : Scheduler {
             counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
             return true;
         }
-        if (stopping.load(std::memory_order_relaxed)) {
+        // 停止时只有"别的线程也都停车或已退出"才退出：还在运行的线程手里的协程可能
+        // 向本池提交新工作（甚至阻塞等它，例如工作线程上的 JoinHandle::join()），先走的
+        // 线程会让那份工作无人执行、析构永远等下去。析构反正要 join 那个运行中的线程，
+        // 让其余线程陪到它停车为止不会让析构更慢。最后一个停车的线程叫醒其余线程一起退出。
+        if (stopping.load(std::memory_order_relaxed) && everyoneElseSettled()) {
             counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
+            ++exited;
+            parkCv.notify_all();
             return false;
         }
         parkCv.wait(lock, [this] {
-            return pendingWakeups != 0U || stopping.load(std::memory_order_relaxed);
+            return pendingWakeups != 0U ||
+                   (stopping.load(std::memory_order_relaxed) && everyoneElseSettled());
         });
         if (pendingWakeups != 0U) {
             // 叫醒本线程的一方已经替它在 searching 里记了一份。
@@ -412,6 +422,11 @@ struct ThreadPool final : Scheduler {
         worker.searchStart = 0U; // 睡过一觉：有新工作，从头快速扫描
         counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
         return true;
+    }
+
+    // parkMutex 内调用：除了调用者（已计入 idle）以外，每个线程不是停车就是已退出。
+    bool everyoneElseSettled() const noexcept {
+        return counters.idle.load(std::memory_order_relaxed) + exited == launched;
     }
 
     // 停车协议与"最后一个搜索者"用的复查：seq_cst 读取，与 push 的 seq_cst 存储配对。
@@ -489,6 +504,8 @@ struct ThreadPool final : Scheduler {
     std::mutex parkMutex;
     std::condition_variable parkCv;
     std::size_t pendingWakeups{}; // 已发出、尚未被领走的唤醒令牌；parkMutex 保护
+    std::size_t exited{};         // 停止时已退出的工作线程数；parkMutex 保护
+    std::size_t launched{};       // 已经起来的工作线程数；parkMutex 保护
     std::atomic<bool> stopping{false};
 };
 
