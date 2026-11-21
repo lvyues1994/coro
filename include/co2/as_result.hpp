@@ -218,10 +218,17 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
     // 时，C++17 起由它直接初始化内层，不经过移动构造，删除了移动构造、只能复制的
     // awaiter 也能用。若先经转发参数传进 constructInner，纯右值已经物化成临时对象，
     // 就只能再移动一次。
+    //
+    // engaged 与 placement new 写在同一个完整表达式里（codex4#3）。C++14 允许不省略复制，
+    // 这时 getAwaiter 交出的纯右值先物化成临时对象，内层从它移动构造，它在完整表达式末尾
+    // 才析构。engaged 若在下一条语句才置位，临时对象的析构一抛异常，已构造的内层就被当成
+    // 未构造，漏了析构。放进同一个表达式，析构临时对象时 engaged 已经为真；构造本身抛出时
+    // 赋值不会求值，engaged 仍为假。
     template <class Awaitable> void launchInner(Awaitable&& awaitable) {
-        ::new (static_cast<void*>(std::addressof(inner)))
-            Inner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)));
-        engaged = true;
+        engaged = (static_cast<void>(::new (static_cast<void*>(std::addressof(inner)))
+                                         Inner(::co2::detail::getAwaiter(
+                                             std::forward<Awaitable>(awaitable)))),
+                   true);
     }
 
     // 包装搬进帧时内层能移动就移动，不能移动（删除了移动构造）就复制。
@@ -230,10 +237,11 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
                                   Inner const&>::type;
 
     // 圆括号直接初始化：AwaiterRef 的构造函数是 explicit。
+    // 与 launchInner 同样写成一个完整表达式。这里的实参已是引用，没有临时对象，只为统一。
     template <class Source> void constructInner(Source&& source) {
-        ::new (static_cast<void*>(std::addressof(inner)))
-            Inner(std::forward<Source>(source));
-        engaged = true;
+        engaged = (static_cast<void>(::new (static_cast<void*>(std::addressof(inner)))
+                                         Inner(std::forward<Source>(source))),
+                   true);
     }
 
 #if CO2_HAS_EXCEPTIONS

@@ -14,7 +14,18 @@ set(co2_test_sources
     edge_case_tests.cpp
     vocabulary_tests.cpp
     completion_tests.cpp
-    completion_components_tests.cpp)
+    completion_components_tests.cpp
+    regression_guard_tests.cpp)
+
+# 回归护栏另编两份（GCC / Clang）。-fno-elide-constructors：C++14 允许不省略复制，临时对象
+# 的生存期问题只在这时暴露。-O0：引用绑定到只声明不定义的静态常量是 ODR 使用，开了优化
+# 常被内联掉，只有不优化时才在链接时报出来；放在后面的 -O0 盖过构建类型给的优化级别。
+set(co2_regression_guard_variants)
+if(NOT MSVC)
+    list(APPEND co2_regression_guard_variants
+         "no-elide|-fno-elide-constructors"
+         "o0|-O0")
+endif()
 
 # 契约违规测试：程序在预期的失败点经由契约处理器以退出码 86 结束。
 set(co2_contract_violation_test_sources
@@ -111,6 +122,17 @@ foreach(co2_test_source IN LISTS co2_test_sources)
     co2_test_target_name("${co2_test_source}" co2_test_target)
     add_executable(${co2_test_target} ${co2_test_source})
     co2_configure_test_target(${co2_test_target})
+    add_test(NAME ${co2_test_target} COMMAND ${co2_test_target})
+endforeach()
+
+foreach(co2_variant IN LISTS co2_regression_guard_variants)
+    string(REPLACE "|" ";" co2_variant "${co2_variant}")
+    list(GET co2_variant 0 co2_variant_name)
+    list(GET co2_variant 1 co2_variant_option)
+    set(co2_test_target co2-regression-guard-tests-${co2_variant_name})
+    add_executable(${co2_test_target} regression_guard_tests.cpp)
+    co2_configure_test_target(${co2_test_target})
+    target_compile_options(${co2_test_target} PRIVATE ${co2_variant_option})
     add_test(NAME ${co2_test_target} COMMAND ${co2_test_target})
 endforeach()
 
