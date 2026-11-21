@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -36,11 +37,11 @@ template <class T> struct Result {
     // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。
     Result(T value) noexcept(std::is_nothrow_move_constructible<T>::value)
         : state{State::value} {
-        ::new (static_cast<void*>(&storage.value)) T(std::move(value));
+        ::new (static_cast<void*>(std::addressof(storage.value))) T(std::move(value));
     }
 
     Result(Error error) noexcept : state{State::error} {
-        ::new (static_cast<void*>(&storage.error)) Error{std::move(error)};
+        ::new (static_cast<void*>(std::addressof(storage.error))) Error{std::move(error)};
     }
 
     // 错误码枚举直接构造出"错误"，理由同 Error 的枚举构造函数。
@@ -64,17 +65,20 @@ template <class T> struct Result {
 
     Result(Result const& other) : state{other.state} {
         if (state == State::value)
-            ::new (static_cast<void*>(&storage.value)) T(other.storage.value);
+            ::new (static_cast<void*>(std::addressof(storage.value)))
+                T(other.storage.value);
         else if (state == State::error)
-            ::new (static_cast<void*>(&storage.error)) Error{other.storage.error};
+            ::new (static_cast<void*>(std::addressof(storage.error)))
+                Error{other.storage.error};
     }
 
     Result(Result&& other) noexcept(std::is_nothrow_move_constructible<T>::value)
         : state{other.state} {
         if (state == State::value)
-            ::new (static_cast<void*>(&storage.value)) T(std::move(other.storage.value));
+            ::new (static_cast<void*>(std::addressof(storage.value)))
+                T(std::move(other.storage.value));
         else if (state == State::error)
-            ::new (static_cast<void*>(&storage.error))
+            ::new (static_cast<void*>(std::addressof(storage.error)))
                 Error{std::move(other.storage.error)};
     }
 
@@ -83,9 +87,10 @@ template <class T> struct Result {
         destroy();
         state = State::stopped;
         if (other.state == State::value)
-            ::new (static_cast<void*>(&storage.value)) T(std::move(other.storage.value));
+            ::new (static_cast<void*>(std::addressof(storage.value)))
+                T(std::move(other.storage.value));
         else if (other.state == State::error)
-            ::new (static_cast<void*>(&storage.error))
+            ::new (static_cast<void*>(std::addressof(storage.error)))
                 Error{std::move(other.storage.error)};
         state = other.state;
         return *this;
@@ -153,7 +158,7 @@ template <> struct Result<void> {
     Result() noexcept : state{State::value} {}
 
     Result(Error error) noexcept : state{State::error} {
-        ::new (static_cast<void*>(&storage.error)) Error{std::move(error)};
+        ::new (static_cast<void*>(std::addressof(storage.error))) Error{std::move(error)};
     }
 
     template <class Enum, class = typename std::enable_if<
@@ -164,12 +169,13 @@ template <> struct Result<void> {
 
     Result(Result const& other) noexcept : state{other.state} {
         if (state == State::error)
-            ::new (static_cast<void*>(&storage.error)) Error{other.storage.error};
+            ::new (static_cast<void*>(std::addressof(storage.error)))
+                Error{other.storage.error};
     }
 
     Result(Result&& other) noexcept : state{other.state} {
         if (state == State::error)
-            ::new (static_cast<void*>(&storage.error))
+            ::new (static_cast<void*>(std::addressof(storage.error)))
                 Error{std::move(other.storage.error)};
     }
 
@@ -177,7 +183,7 @@ template <> struct Result<void> {
         destroy();
         state = other.state;
         if (state == State::error)
-            ::new (static_cast<void*>(&storage.error))
+            ::new (static_cast<void*>(std::addressof(storage.error)))
                 Error{std::move(other.storage.error)};
         return *this;
     }

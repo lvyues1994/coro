@@ -477,6 +477,51 @@ void unitIsAnEmptyValue() {
     CHECK(done == co2::Unit{});
 }
 
+// 就地构造与 operator-> 取的是对象的真实地址（codex#14）：值类型重载了 operator&
+// （返回别处，或者干脆删掉）时，Result 与 optional 都不能经过它。
+struct AddressDecoy {
+    int value;
+};
+AddressDecoy decoyTarget{-1};
+
+struct RedirectsItsAddress {
+    explicit RedirectsItsAddress(int value_) noexcept : value{value_} {}
+    // 重载的 operator& 指向别处：经它就地构造会把对象建到 decoyTarget 上。
+    AddressDecoy* operator&() noexcept { return &decoyTarget; }
+    AddressDecoy const* operator&() const noexcept { return &decoyTarget; }
+
+    int value;
+};
+
+struct NoAddressOf {
+    explicit NoAddressOf(int value_) noexcept : value{value_} {}
+    void operator&() const = delete;
+
+    int value;
+};
+
+void resultsAndOptionalsIgnoreAnOverloadedAddressOf() {
+    co2::Result<RedirectsItsAddress> redirected{RedirectsItsAddress{7}};
+    CHECK(redirected.hasValue() && redirected.value().value == 7);
+    CHECK(decoyTarget.value == -1);
+    auto copied = redirected;
+    auto moved = std::move(copied);
+    moved = std::move(redirected);
+    CHECK(moved.value().value == 7 && decoyTarget.value == -1);
+
+    // 删掉 operator& 的类型：任何一处经过它都编译不过。
+    co2::Result<NoAddressOf> result{NoAddressOf{3}};
+    auto resultCopy = result;
+    auto resultMoved = std::move(resultCopy);
+    resultMoved = std::move(result);
+    CHECK(resultMoved.value().value == 3);
+
+    co2::optional<NoAddressOf> optional{NoAddressOf{4}};
+    CHECK(optional->value == 4);
+    auto const& constOptional = optional;
+    CHECK(constOptional->value == 4);
+}
+
 } // namespace
 
 int main() {
@@ -503,5 +548,6 @@ int main() {
     aResultOfErrorCodeRequiresExplicitDisambiguationAndSupportsRvalueError();
     anUnscopedErrorEnumStillMakesAnErrorForArithmeticValues();
     unitIsAnEmptyValue();
+    resultsAndOptionalsIgnoreAnOverloadedAddressOf();
     return 0;
 }

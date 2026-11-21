@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -117,8 +118,8 @@ template <class T> struct optional {
     T const& operator*() const& noexcept { return checked(); }
     T&& operator*() && noexcept { return std::move(checked()); }
 
-    T* operator->() noexcept { return &checked(); }
-    T const* operator->() const noexcept { return &checked(); }
+    T* operator->() noexcept { return std::addressof(checked()); }
+    T const* operator->() const noexcept { return std::addressof(checked()); }
 
     T& value() & noexcept { return checked(); }
     T const& value() const& noexcept { return checked(); }
