@@ -72,8 +72,8 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
     // 指针。前置条件：槽里是一个 T。
     template <class T> void resetAs() noexcept { resetAs<T>(get<T>()); }
 
-    // 同上，调用方手里已经有 emplace() / get() 返回的那个对象：直接析构它，不再从存储
-    // 重新求一次指针（重新求要经过 launder，见 FrameCore 的"launder 的次数"）。
+    // 同上，调用方手里已经有 emplace() / get() 返回的那个对象时，直接析构它，不再从
+    // 存储重新求一次指针。
     template <class T> void resetAs(T& object) noexcept {
         resetAsImpl<T>(object, NeedsNoDestroy<T>{});
     }

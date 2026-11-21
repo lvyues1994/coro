@@ -222,8 +222,8 @@ template <class Promise, class Params, class Body> struct FrameCore {
     // awaiter 与局部已销毁，promise 已收到结果，final_suspend 已经求值——`next` 是要转移
     // 到的目标，Body 必须立刻返回它，不能再碰自己的任何成员。
     //
-    // `awaiter` 是恢复点上从槽里取出（launder）一次的那个对象，之后的 await_resume 与
-    // 复位都用它。
+    // `awaiter` 是在恢复点上从槽里取出的 awaiter 引用；已停止或出错时，deliver… 直接
+    // 用它完成复位，不从槽里再取一次。
     template <class Awaiter> bool finishUnlessValue(Awaiter& awaiter, FrameHeader*& next) {
         return finishUnlessValue(awaiter, next,
                                  typename HasAwaitCompletion<Awaiter>::type{});

@@ -234,11 +234,13 @@
 //   - _co2_context（operator() 的形参）：捕获、帧局部或无初始化式的栈局部取这个名字时
 //     被它遮蔽。类型对不上时编译错误；只在类型恰好对得上时静默。不用占位成员把这种
 //     情形变成重复声明：那会让 -Wshadow 在每个挂起点报警。
-// 恢复点上不给 awaiter 起名字：每次用到都重新取 _co2_context.awaiter<T>()（只是帧内
-// 固定偏移，cachegrind 每次 await 的指令数不增），resume 目标里提到的 _co2_awaiter /
-// _co2_resumed 都还是用户自己的名字（与 cb51fc2 一致）。awaiter 的类型不起别名，直接
-// 重复类型记号；_co2_next 关在内层块里，resume 目标看不见它。以 _co2_ 开头的名字留给
-// 宏使用，见文件开头。
+// 恢复点上不给 awaiter 起名字：每次用到都重新取 _co2_context.awaiter<T>()（GCC14 与
+// Clang 的 cachegrind 每次 await 指令数不增，GCC17 因 std::launder 与 d2226f3 持平），
+// resume 目标与 awaitable 表达式里提到的 _co2_resumed / _co2_next 都还是用户自己的
+// 名字（与 cb51fc2 一致；resume 目标里的 _co2_awaiter 也一样）。awaiter 的类型不起别名，
+// 直接重复类型记号；收尾的 FrameHeader* 用内层块里的 _co2_params_slot（已在 ramp 保留），
+// 不另占 _co2_next（68ac34a 曾用 _co2_next，在 awaitable 表达式用到同名变量时误选了
+// FrameHeader*）。以 _co2_ 开头的名字留给宏使用，见文件开头。
 //
 // 不挂起（await_ready 为真，或 await_suspend 返回 false）时控制流顺着走进 case 标签：
 // 这是有意的贯穿，标注出来，见 config.hpp 的 CO2_DETAIL_FALLTHROUGH。
@@ -258,12 +260,12 @@
         CO2_DETAIL_FALLTHROUGH;                                                        \
     case CO2_DETAIL_SUSPEND_POINT(unique):                                             \
         {                                                                              \
-            ::co2::detail::FrameHeader* _co2_next = nullptr;                           \
+            ::co2::detail::FrameHeader* _co2_params_slot = nullptr;                    \
             if (_co2_context.finishUnlessValue(                                        \
                     _co2_context                                                       \
                         .template awaiter<CO2_DETAIL_PP_REMOVE_PARENS_I awaiter_type>(), \
-                    _co2_next))                                                        \
-                return _co2_next;                                                      \
+                    _co2_params_slot))                                                 \
+                return _co2_params_slot;                                               \
         }                                                                              \
         resume(_co2_context                                                            \
                    .template awaiter<CO2_DETAIL_PP_REMOVE_PARENS_I awaiter_type>()     \

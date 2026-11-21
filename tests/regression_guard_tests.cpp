@@ -991,6 +991,31 @@ auto resumesIntoNext() CO2_BEG(co2::Task<int>, (), int _co2_next{};) {
 }
 CO2_END
 
+template <class T> auto echoValue(T value) CO2_BEG(co2::Task<T>, (value)) {
+    CO2_RETURN(value);
+}
+CO2_END
+
+// awaitable 表达式里提到 _co2_next / _co2_resumed 时，decltype((expression)) 同样
+// 取到用户的变量（68ac34a 曾把 _co2_next 声明在 finishUnlessValue 的 awaiter 之前，
+// 模板推导出 FrameHeader* 导致断言失败）。
+ReadyValue makeReady(int value) noexcept { return ReadyValue{value}; }
+
+auto awaitsNextInExpression(int _co2_next)
+    CO2_BEG(co2::Task<int>, (_co2_next), int r{}; int s{};) {
+    CO2_AWAIT_SET(r, echoValue(_co2_next));
+    CO2_AWAIT_SET(s, makeReady(_co2_next));
+    CO2_RETURN(r + s);
+}
+CO2_END
+
+auto awaitsResumedInExpression(int _co2_resumed)
+    CO2_BEG(co2::Task<int>, (_co2_resumed), int r{};) {
+    CO2_AWAIT_SET(r, echoValue(_co2_resumed));
+    CO2_RETURN(r);
+}
+CO2_END
+
 auto awaitsWithAwaiterTypeName() CO2_BEG(co2::Task<int>, (), int got{};) {
     CO2_AWAIT_SET(got, ReadyValue{_co2_awaiter_type{}.value});
     CO2_RETURN(got);
@@ -1042,6 +1067,8 @@ void macroNamesDoNotChangeTheMeaningOfUserNames() {
     CHECK(*co2::syncWait(readsAt(&macroNameMarker)) == 7);
     CHECK(*co2::syncWait(readsOtherNames(1, 2, 3)) == 123);
     CHECK(*co2::syncWait(resumesIntoNext()) == 5);
+    CHECK(*co2::syncWait(awaitsNextInExpression(42)) == 84);
+    CHECK(*co2::syncWait(awaitsResumedInExpression(43)) == 43);
     CHECK(*co2::syncWait(awaitsWithAwaiterTypeName()) == 6);
     CHECK(*co2::syncWait(resumesIntoResumed()) == 8);
     CHECK(*co2::syncWait(resumesIntoAwaiter()) == 9);
