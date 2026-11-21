@@ -630,6 +630,54 @@ void bracesClearAnOptional() {
     CHECK(assigned.has_value() && *assigned == 9);
 }
 
+// root = *root->next：来源 optional 归目标的值所有，销毁目标的旧值会连带销毁来源
+// （codex2#6）。来源放在固定缓冲区里，被销毁时把字节清零：修复前的赋值先 reset，
+// 再读到"已销毁、engaged 为 0"的来源，确定地得到空，不依赖 ASan 才能发现。
+struct OwnedNode {
+    std::string name;
+    std::shared_ptr<co2::optional<OwnedNode>> next;
+};
+
+using OwnedSlot = co2::optional<OwnedNode>;
+
+alignas(OwnedSlot) unsigned char ownedSourceBytes[sizeof(OwnedSlot)];
+
+void destroyOwnedSource(OwnedSlot* destroyed) {
+    destroyed->~OwnedSlot();
+    unsigned char volatile* const bytes = ownedSourceBytes;
+    for (std::size_t i = 0; i != sizeof(OwnedSlot); ++i)
+        bytes[i] = 0;
+}
+
+std::shared_ptr<OwnedSlot> makeOwnedSource(std::string name) {
+    auto* const slot = ::new (static_cast<void*>(ownedSourceBytes))
+        OwnedSlot{OwnedNode{std::move(name), nullptr}};
+    return std::shared_ptr<OwnedSlot>{slot, destroyOwnedSource};
+}
+
+void assignmentFromAnOptionalOwnedByTheTarget() {
+    {
+        OwnedSlot root{OwnedNode{"root", makeOwnedSource("child")}};
+        root = *root->next; // 复制赋值
+        CHECK(root.has_value());
+        CHECK(root->name == "child");
+        CHECK(root->next == nullptr);
+    }
+    {
+        OwnedSlot root{OwnedNode{"root", makeOwnedSource("child")}};
+        root = std::move(*root->next); // 移动赋值
+        CHECK(root.has_value());
+        CHECK(root->name == "child");
+    }
+    {
+        // 来源为空：目标清空，之后不再读来源。
+        OwnedSlot root{OwnedNode{"root", makeOwnedSource("child")}};
+        root->next->reset();
+        root = *root->next;
+        CHECK(not root.has_value());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -660,5 +708,6 @@ int main() {
     resultsAndOptionalsIgnoreAnOverloadedAddressOf();
     containersOfNonCopyableOptionalsAndResultsGrowByMoving();
     bracesClearAnOptional();
+    assignmentFromAnOptionalOwnedByTheTarget();
     return 0;
 }

@@ -17,8 +17,9 @@
 //   - 空的时候 value()、operator* 与 operator-> 是契约违规。std 里 value() 抛
 //     bad_optional_access、后两者是未定义行为；这里统一，开不开异常行为相同。
 //   - 赋值不走 T 的赋值运算符：已有值时先构造新值、再销毁旧值并把新值移进来，因此
-//     opt = *opt 这类自别名赋值是安全的；T 不能移动构造时退回"先销毁再构造"，这时不
-//     支持自别名。构造抛出时 optional 可能变空。
+//     opt = *opt 这类自别名赋值、root = *root->next 这类"来源归自己所有"的赋值都是
+//     安全的；T 不能移动构造时退回"先销毁再构造"，这时不支持这两种别名。构造抛出时
+//     optional 可能变空。
 //   - 复制构造与复制赋值只在 T 可复制构造时存在，类型特征如实反映 T。
 //   - opt = {} 与 std 一样清空（T 是否可复制、是否为标量都一样）。
 //   - 不是 constexpr，不保留 T 的平凡性；没有 in_place 构造、optional<U> 的转换构造、
@@ -88,18 +89,31 @@ template <class T> struct optional {
         return *this;
     }
 
+    // other 可能归 *this 的值所有（root = *root->next）：先销毁自己的值会连带销毁
+    // other。所以先读 other 的状态，两边都有值时先复制 / 移动出替换对象再销毁旧值
+    // （assignOver），之后不再碰 other（codex2#6）。
     optional& operator=(CopySource const& other) {
         if (this == &other) return *this;
-        reset();
-        if (other.engaged) construct(other.get());
+        if (not other.engaged) {
+            reset();
+        } else if (not engaged) {
+            construct(other.get());
+        } else {
+            assignOver(other.get(), std::is_move_constructible<T>{});
+        }
         return *this;
     }
 
     optional&
     operator=(optional&& other) noexcept(std::is_nothrow_move_constructible<T>::value) {
         if (this == &other) return *this;
-        reset();
-        if (other.engaged) construct(std::move(other.get()));
+        if (not other.engaged) {
+            reset();
+        } else if (not engaged) {
+            construct(std::move(other.get()));
+        } else {
+            assignOver(std::move(other.get()), std::is_move_constructible<T>{});
+        }
         return *this;
     }
 
