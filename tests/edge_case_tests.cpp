@@ -553,6 +553,53 @@ void aTaskMayReturnABracedInitializerList() {
     CHECK(pair->first == 1 && pair->second == 2);
 }
 
+// next() 挂起期间移动 AsyncGenerator（新旧对象都活着，codex#11）：NextAwaiter 记的是
+// 生产者帧，不是包装对象的地址，恢复后照样取得到结果；之后从新对象继续消费。
+co2::coroutine_handle<> parkedProducer;
+
+struct ParkProducer {
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(co2::coroutine_handle<> const producer) const noexcept {
+        parkedProducer = producer;
+    }
+    void await_resume() const noexcept {}
+};
+
+auto parksBeforeEachYield() CO2_BEG(co2::AsyncGenerator<int>, ()) {
+    CO2_AWAIT(ParkProducer{});
+    CO2_YIELD(42);
+    CO2_AWAIT(ParkProducer{});
+    CO2_YIELD(43);
+}
+CO2_END
+
+// 只问 next()，不读 value()：stream 引用的那个包装对象在挂起期间会被移走。
+auto advanceOnce(co2::AsyncGenerator<int>& stream)
+    CO2_BEG(co2::Task<bool>, (stream), bool has{};) {
+    CO2_AWAIT_SET(has, stream.next());
+    CO2_RETURN(has);
+}
+CO2_END
+
+void asyncGeneratorMayBeMovedWhileNextIsSuspended() {
+    auto original = parksBeforeEachYield();
+    auto first = advanceOnce(original);
+    co2::detail::TaskAccess::start(first, co2::noop_coroutine()); // next() 挂起，生产者停车
+    CHECK(parkedProducer && not co2::detail::TaskAccess::isDone(first));
+    auto moved = std::move(original); // 两个包装对象都活着
+    auto const producer = std::exchange(parkedProducer, co2::coroutine_handle<>{});
+    producer.resume(); // 生产者 yield 42，消费者恢复
+    CHECK(co2::detail::TaskAccess::isDone(first));
+    CHECK(co2::detail::TaskAccess::takeResult(first));
+    CHECK(not original && moved.value() == 42);
+
+    auto second = advanceOnce(moved);
+    co2::detail::TaskAccess::start(second, co2::noop_coroutine());
+    std::exchange(parkedProducer, co2::coroutine_handle<>{}).resume();
+    CHECK(co2::detail::TaskAccess::takeResult(second));
+    CHECK(moved.value() == 43);
+}
+
 } // namespace
 
 int main() {
@@ -577,5 +624,6 @@ int main() {
     defaultThreadCountFollowsHardwareConcurrency();
     manyExternalThreadsSubmitConcurrently();
     spawnedTasksMaySpawnAndAwaitOnTheSamePool();
+    asyncGeneratorMayBeMovedWhileNextIsSuspended();
     return 0;
 }

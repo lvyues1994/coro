@@ -169,12 +169,14 @@ template <class T> struct AsyncGeneratorPromise {
 template <class T> struct AsyncGenerator {
     using promise_type = detail::AsyncGeneratorPromise<T>;
 
+    // 记生产者帧的句柄，不记 AsyncGenerator 包装对象的地址：next() 挂起期间包装对象被
+    // 移动（新旧都活着）时，帧不动，恢复后照样从它取结果。
     struct NextAwaiter {
-        AsyncGenerator* owner;
+        coroutine_handle<promise_type> producer;
 
         bool await_ready() const noexcept {
-            CO2_CONTRACT_CHECK(owner->handle);
-            return owner->handle.promise().finished;
+            CO2_CONTRACT_CHECK(producer);
+            return producer.promise().finished;
         }
 
         // 记下消费者，转移进生产者（首次：从初始挂起点启动；之后：从 yield 点继续）。
@@ -182,18 +184,18 @@ template <class T> struct AsyncGenerator {
         template <class ConsumerPromise>
         coroutine_handle<>
         await_suspend(coroutine_handle<ConsumerPromise> const consumer) noexcept {
-            auto& promise = owner->handle.promise();
+            auto& promise = producer.promise();
             CO2_CONTRACT_CHECK(not promise.consumer);
             promise.stored.reset();
             promise.consumer = consumer;
             detail::inheritStopToken(promise.stopToken, consumer);
-            return owner->handle;
+            return producer;
         }
 
         // 不认识 await_completion() 的调用方直接走到这里：生产者的错误在这里抛出（同样
         // 只抛一次）；已停止没有值可给，是契约违规。
         bool await_resume() {
-            auto& promise = owner->handle.promise();
+            auto& promise = producer.promise();
             using Ending = typename promise_type::Ending;
             if (promise.ending == Ending::error)
                 CO2_DETAIL_RAISE_OR_FAIL(promise.takeEnding().error(),
@@ -205,7 +207,7 @@ template <class T> struct AsyncGenerator {
 
         // 生产者出错或已停止：这一次 next() 以同样的结果完成。
         Completion await_completion() noexcept {
-            return owner->handle.promise().takeEnding();
+            return producer.promise().takeEnding();
         }
     };
 
@@ -231,7 +233,7 @@ template <class T> struct AsyncGenerator {
     explicit operator bool() const noexcept { return static_cast<bool>(handle); }
 
     // 推进到下一个元素：await 结果为 true 时 value() 可用，直到下一次 next()。
-    NextAwaiter next() noexcept { return NextAwaiter{this}; }
+    NextAwaiter next() noexcept { return NextAwaiter{handle}; }
 
     T& value() noexcept {
         CO2_CONTRACT_CHECK(handle && handle.promise().stored.hasValue());
