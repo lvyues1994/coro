@@ -70,7 +70,13 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
 
     // 类型已知的复位：await 正常结束时生成的代码知道 awaiter 的类型，直接析构，不经函数
     // 指针。前置条件：槽里是一个 T。
-    template <class T> void resetAs() noexcept { resetAsImpl<T>(NeedsNoDestroy<T>{}); }
+    template <class T> void resetAs() noexcept { resetAs<T>(get<T>()); }
+
+    // 同上，调用方手里已经有 emplace() / get() 返回的那个对象：直接析构它，不再从存储
+    // 重新求一次指针（重新求要经过 launder，见 FrameCore 的"launder 的次数"）。
+    template <class T> void resetAs(T& object) noexcept {
+        resetAsImpl<T>(object, NeedsNoDestroy<T>{});
+    }
 
   private:
     using Destroy = void (*)(void*);
@@ -82,12 +88,20 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
         std::integral_constant<bool, AwaitSlotInline<Capacity, T>::value &&
                                          std::is_trivially_destructible<T>::value>;
 
-    template <class T> void resetAsImpl(std::true_type) noexcept {}
+    template <class T> void resetAsImpl(T&, std::true_type) noexcept {}
 
-    template <class T> void resetAsImpl(std::false_type) noexcept {
+    template <class T> void resetAsImpl(T& object, std::false_type) noexcept {
         assert(destroy == &destroyObject<T>);
         destroy = nullptr;
-        destroyImpl<T>(storage, InlineTag<T>{});
+        destroyKnown(object, InlineTag<T>{});
+    }
+
+    template <class T> static void destroyKnown(T& object, std::true_type) noexcept {
+        object.~T();
+    }
+
+    template <class T> static void destroyKnown(T& object, std::false_type) noexcept {
+        HeapObject<T>::destroy(std::addressof(object));
     }
 
     template <class T> void registerDestroy(std::true_type) noexcept {}

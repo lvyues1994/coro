@@ -9,10 +9,14 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "co2/async_generator.hpp"
 #include "co2/coroutine.hpp"
+#include "co2/generator.hpp"
+#include "co2/task.hpp"
 #include "trace.hpp"
 
 namespace {
@@ -1401,6 +1405,108 @@ void coReturnDestroysEveryLocalBeforeFinalSuspend() {
     CHECK(returnOrderEvents == natural);
 }
 
+// ---------------------------------------------------------------------------
+// promise 的两种存放方式（见 coroutine_handle.hpp 的 PromiseStorage）：标准布局的
+// promise 是 union 成员，按名字访问；其余的放在字节数组里、经 launder 取回。两条路径
+// 上 promise 都由帧构造与销毁，句柄与 promise 互相换算得到的是同一个对象。
+
+static_assert(std::is_standard_layout<co2::Task<int>::promise_type>::value &&
+                  std::is_standard_layout<co2::Task<>::promise_type>::value &&
+                  std::is_standard_layout<co2::Generator<int>::promise_type>::value &&
+                  std::is_standard_layout<co2::AsyncGenerator<int>::promise_type>::value,
+              "the library's promises take the launder-free path");
+
+int mixedAccessPromisesAlive = 0;
+
+template <bool StandardLayout> struct LayoutProbe;
+
+template <bool StandardLayout> struct LayoutProbePromise;
+
+// 公有与私有数据成员混用：不是标准布局。
+template <> struct LayoutProbePromise<false> {
+    LayoutProbePromise() noexcept { ++mixedAccessPromisesAlive; }
+    ~LayoutProbePromise() { --mixedAccessPromisesAlive; }
+    LayoutProbe<false> get_return_object() noexcept;
+    co2::suspend_always initial_suspend() noexcept { return {}; }
+    co2::suspend_always final_suspend() noexcept { return {}; }
+    void return_value(int v) noexcept { value = v; }
+#if CO2_HAS_EXCEPTIONS
+    void unhandled_exception() noexcept { std::abort(); }
+#endif
+    int value{};
+    int tag() const noexcept { return marker; }
+
+  private:
+    int marker{7};
+};
+
+template <> struct LayoutProbePromise<true> {
+    LayoutProbePromise() noexcept { ++mixedAccessPromisesAlive; }
+    ~LayoutProbePromise() { --mixedAccessPromisesAlive; }
+    LayoutProbe<true> get_return_object() noexcept;
+    co2::suspend_always initial_suspend() noexcept { return {}; }
+    co2::suspend_always final_suspend() noexcept { return {}; }
+    void return_value(int v) noexcept { value = v; }
+#if CO2_HAS_EXCEPTIONS
+    void unhandled_exception() noexcept { std::abort(); }
+#endif
+    int value{};
+};
+
+static_assert(not std::is_standard_layout<LayoutProbePromise<false>>::value,
+              "this promise takes the byte-array path");
+static_assert(std::is_standard_layout<LayoutProbePromise<true>>::value,
+              "this promise takes the union path");
+
+template <bool StandardLayout> struct LayoutProbe {
+    using promise_type = LayoutProbePromise<StandardLayout>;
+    co2::coroutine_handle<promise_type> handle;
+};
+
+LayoutProbe<false> LayoutProbePromise<false>::get_return_object() noexcept {
+    return {co2::coroutine_handle<LayoutProbePromise>::from_promise(*this)};
+}
+
+LayoutProbe<true> LayoutProbePromise<true>::get_return_object() noexcept {
+    return {co2::coroutine_handle<LayoutProbePromise>::from_promise(*this)};
+}
+
+auto probeNonStandardLayout(int v) CO2_BEG(LayoutProbe<false>, (v)) {
+    CO2_AWAIT(co2::suspend_always{});
+    CO2_RETURN(v + 1);
+}
+CO2_END
+
+auto probeStandardLayout(int v) CO2_BEG(LayoutProbe<true>, (v)) {
+    CO2_AWAIT(co2::suspend_always{});
+    CO2_RETURN(v + 2);
+}
+CO2_END
+
+void checkProbeTag(LayoutProbePromise<false> const& promise) { CHECK(promise.tag() == 7); }
+void checkProbeTag(LayoutProbePromise<true> const&) {}
+
+template <class Probe> void runLayoutProbe(Probe probe, int const expected) {
+    using Promise = typename Probe::promise_type;
+    auto const handle = probe.handle;
+    CHECK(mixedAccessPromisesAlive == 1);
+    auto& promise = handle.promise();
+    CHECK(co2::coroutine_handle<Promise>::from_promise(promise) == handle);
+    CHECK(&co2::coroutine_handle<Promise>::from_address(handle.address()).promise() ==
+          &promise);
+    handle.resume();
+    handle.resume();
+    CHECK(handle.done() && handle.promise().value == expected);
+    checkProbeTag(handle.promise());
+    handle.destroy();
+    CHECK(mixedAccessPromisesAlive == 0);
+}
+
+void promisesOfEitherLayoutLiveInTheFrame() {
+    runLayoutProbe(probeNonStandardLayout(40), 41);
+    runLayoutProbe(probeStandardLayout(40), 42);
+}
+
 } // namespace
 
 int main() {
@@ -1442,4 +1548,5 @@ int main() {
     overAlignedFramesAreAlignedOnEveryAllocationPath();
     localsAndReferenceParametersSurviveSuspension();
     coReturnDestroysEveryLocalBeforeFinalSuspend();
+    promisesOfEitherLayoutLiveInTheFrame();
 }

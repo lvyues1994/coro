@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <type_traits>
 
 #include "co2/contract.hpp"
@@ -100,16 +101,47 @@ namespace detail {
 
 // 帧的标准布局前缀：帧头在偏移 0，promise 存储紧随其后。CoroutineFrame 把它作为
 // 第一个成员，因此 FrameHeader*、FramePrefix* 与帧对象地址三者相同。
+// promise 的存储。
+//
+// 标准布局的 promise（库里的全部 promise，以及绝大多数自定义的）是匿名 union 的成员：
+// 在这个成员的位置上 placement new 出来的对象就是这个成员，之后按成员名访问即可，
+// 不需要 std::launder（std::optional 的通行实现也是这样存放值）。这是热路径：
+// coroutine_handle::promise()、协程体里的 promise() 每次 await 都要走好几回，GCC 对
+// launder 的结果做不了存储转发与别名分析，C++17 下每次 await 会多出十几条指令。
+//
+// 其余的 promise 放在字节数组里：union 里放一个非标准布局的成员会让整个前缀失去标准
+// 布局，而帧头 → 前缀的转换依赖它。从字节数组取回对象按标准要经 launder。
+template <class Promise, bool = std::is_standard_layout<Promise>::value>
+struct PromiseStorage {
+    // 不构造、不析构 union 成员：promise 由帧显式构造（constructPromiseFor）与销毁。
+    PromiseStorage() noexcept {}
+    ~PromiseStorage() {}
+
+    void* address() noexcept { return std::addressof(value); }
+    Promise& get() noexcept { return value; }
+
+    union {
+        Promise value;
+    };
+};
+
+template <class Promise> struct PromiseStorage<Promise, false> {
+    void* address() noexcept { return bytes; }
+    Promise& get() noexcept { return *launderPointer(reinterpret_cast<Promise*>(bytes)); }
+
+    alignas(Promise) unsigned char bytes[sizeof(Promise)];
+};
+
 template <class Promise> struct FramePrefix {
     FrameHeader header;
-    alignas(Promise) unsigned char promise[sizeof(Promise)];
+    PromiseStorage<Promise> promise;
 };
 
 template <class Promise> Promise& promiseOf(FrameHeader* const header) noexcept {
     static_assert(std::is_standard_layout<FramePrefix<Promise>>::value,
                   "FramePrefix must stay standard-layout");
     auto* const prefix = reinterpret_cast<FramePrefix<Promise>*>(header);
-    return *launderPointer(reinterpret_cast<Promise*>(prefix->promise));
+    return prefix->promise.get();
 }
 
 template <class Promise> FrameHeader* headerOfPromise(Promise& promise) noexcept {

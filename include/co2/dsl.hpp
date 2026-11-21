@@ -62,8 +62,8 @@
         struct _co2_capture_pack {                                                     \
             CO2_DETAIL_PP_CAT(CO2_DETAIL_SELF_PACK_MEMBER_, object_parameter)          \
             CO2_DETAIL_PP_TUPLE_FOR_EACH(CO2_DETAIL_CAPTURE_MEMBER, captures)          \
-            void _co2_construct_promise(void* const _co2_at) {                         \
-                ::co2::detail::constructPromise<_co2_promise_type>(                    \
+            _co2_promise_type* _co2_construct_promise(void* const _co2_at) {           \
+                return ::co2::detail::constructPromise<_co2_promise_type>(             \
                     _co2_at,                                                           \
                     CO2_DETAIL_PP_CAT(CO2_DETAIL_SELF_PROMISE_ARGUMENT_,               \
                                       object_parameter)                                \
@@ -212,26 +212,28 @@
     do {                                                                               \
         using _co2_awaiter_type = CO2_DETAIL_PP_REMOVE_PARENS_I awaiter_type;          \
         _co2_context.suspendPoint = CO2_DETAIL_SUSPEND_POINT(unique);                  \
-        if (not _co2_context                                                           \
-                    .template emplaceAwaiter<_co2_awaiter_type>(                       \
-                        ::co2::detail::getAwaiter(awaitable_expression))               \
-                    .await_ready()) {                                                  \
-            _co2_context.markSuspended();                                              \
-            auto const _co2_outcome = ::co2::detail::suspendWith(                      \
-                _co2_context.template awaiter<_co2_awaiter_type>(),                    \
-                _co2_context.handle());                                                \
-            if (_co2_outcome.suspended) return _co2_outcome.next;                      \
-            _co2_context.markRunning();                                                \
+        {                                                                              \
+            auto& _co2_awaiter =                                                       \
+                _co2_context.template emplaceAwaiter<_co2_awaiter_type>(               \
+                    ::co2::detail::getAwaiter(awaitable_expression));                  \
+            if (not _co2_awaiter.await_ready()) {                                      \
+                _co2_context.markSuspended();                                          \
+                auto const _co2_outcome =                                              \
+                    ::co2::detail::suspendWith(_co2_awaiter, _co2_context.handle());   \
+                if (_co2_outcome.suspended) return _co2_outcome.next;                  \
+                _co2_context.markRunning();                                            \
+            }                                                                          \
         }                                                                              \
         CO2_DETAIL_FALLTHROUGH;                                                        \
     case CO2_DETAIL_SUSPEND_POINT(unique):                                             \
         {                                                                              \
+            auto& _co2_resumed = _co2_context.template awaiter<_co2_awaiter_type>();   \
             ::co2::detail::FrameHeader* _co2_next = nullptr;                           \
-            if (_co2_context.template finishUnlessValue<_co2_awaiter_type>(_co2_next)) \
+            if (_co2_context.finishUnlessValue(_co2_resumed, _co2_next))               \
                 return _co2_next;                                                      \
+            resume(_co2_resumed.await_resume());                                       \
+            _co2_context.resetAwaiterAs(_co2_resumed);                                 \
         }                                                                              \
-        resume(_co2_context.template awaiter<_co2_awaiter_type>().await_resume());     \
-        _co2_context.template resetAwaiterAs<_co2_awaiter_type>();                     \
     } while (false)
 
 // co_await e：经过 await_transform。

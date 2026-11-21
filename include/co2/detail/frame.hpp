@@ -99,9 +99,21 @@ template <class Promise, class Params, class Body> struct FrameCore {
     AwaitSlot<AwaitStorageSize<Promise>::value> slot;
 
     // ---- Body 侧的访问 ----
+    //
+    // launder 的次数。从字节存储取回用 placement new 构造的对象按标准要经 std::launder
+    // （config.hpp 的 launderPointer）。GCC 在 C++17 及以上把它保留为一个直到生成代码
+    // 才消失的内部调用，它的结果与原指针之间的关系对存储转发、别名分析不可见：同一次
+    // await 里每多一次 launder，GCC 就可能多出重新加载、重复检查和多余的写。热路径因此
+    // 只在必要处 launder，取到的引用在对象的生存期内一直复用（标准只要求指针确实指向
+    // 那个对象，不要求每次重新 launder）：
+    //   - promise 是 PromiseStorage 的 union 成员（标准布局时），按名字访问，不需要
+    //     launder；ramp 用构造它的 new 表达式给出的指针。
+    //   - Body 每一步在 step 入口 launder 一次，整步只用这一个引用。
+    //   - awaiter：emplace 返回 new 表达式给出的引用，await_ready / await_suspend 用它；
+    //     恢复点 launder 一次，await_completion、await_resume 与复位都用这一个。
 
     Promise& promise() noexcept {
-        return *launderPointer(reinterpret_cast<Promise*>(prefix.promise));
+        return prefix.promise.get();
     }
     Params& params() noexcept {
         return *launderPointer(reinterpret_cast<Params*>(paramsStorage));
@@ -131,8 +143,9 @@ template <class Promise, class Params, class Body> struct FrameCore {
     void resetAwaiter() noexcept { slot.reset(); }
 
     // await 正常结束：awaiter 的类型已知，直接析构（平凡析构的内联 awaiter 是空操作）。
-    template <class Awaiter> void resetAwaiterAs() noexcept {
-        slot.template resetAs<Awaiter>();
+    // 传入的是 emplaceAwaiter() / awaiter() 已经给出的那个对象。
+    template <class Awaiter> void resetAwaiterAs(Awaiter& awaiter) noexcept {
+        slot.template resetAs<Awaiter>(awaiter);
     }
 
     // 一经调用 await_suspend，协程即视为挂起；另一线程可以在 await_suspend 返回前
@@ -146,8 +159,9 @@ template <class Promise, class Params, class Body> struct FrameCore {
     // 之前"的异常（get_return_object、initial_suspend、await_ready、await_suspend）全部
     // 发生在 ramp 里，由 runRamp 销毁帧并抛给调用方。
     void finishInitialSuspend() {
-        awaiter<InitialAwaiter>().await_resume();
-        resetAwaiterAs<InitialAwaiter>();
+        auto& initial = awaiter<InitialAwaiter>();
+        initial.await_resume();
+        resetAwaiterAs<InitialAwaiter>(initial);
     }
 
     // 掉出协程末尾：有 return_void 就调用它；没有时标准是未定义行为，这里报告契约违规。
@@ -200,14 +214,17 @@ template <class Promise, class Params, class Body> struct FrameCore {
     // 照常调用 await_resume() 并继续。返回 true：出错或已停止，协程已经就此结束——
     // awaiter 与局部已销毁，promise 已收到结果，final_suspend 已经求值——`next` 是要转移
     // 到的目标，Body 必须立刻返回它，不能再碰自己的任何成员。
-    template <class Awaiter> bool finishUnlessValue(FrameHeader*& next) {
-        return finishUnlessValue<Awaiter>(next,
-                                          typename HasAwaitCompletion<Awaiter>::type{});
+    //
+    // `awaiter` 是恢复点上从槽里取出（launder）一次的那个对象，之后的 await_resume 与
+    // 复位都用它。
+    template <class Awaiter> bool finishUnlessValue(Awaiter& awaiter, FrameHeader*& next) {
+        return finishUnlessValue(awaiter, next,
+                                 typename HasAwaitCompletion<Awaiter>::type{});
     }
 
   private:
     template <class Awaiter>
-    bool finishUnlessValue(FrameHeader*&, std::false_type) noexcept {
+    bool finishUnlessValue(Awaiter&, FrameHeader*&, std::false_type) noexcept {
         return false;
     }
 
@@ -221,36 +238,37 @@ template <class Promise, class Params, class Body> struct FrameCore {
     // GCC -O2 为协程体生成的指令随之改变，基准的"对称转移"一项从 12.0 变成 12.6 纳秒；
     // 分开写时，GCC 与 Clang 生成的指令都与拆出 deliver… 之前逐条相同。
     template <class Awaiter>
-    bool finishUnlessValue(FrameHeader*& next, std::true_type) {
-        Completion completion = awaiter<Awaiter>().await_completion();
+    bool finishUnlessValue(Awaiter& awaiter, FrameHeader*& next, std::true_type) {
+        Completion completion = awaiter.await_completion();
         if (completion.isValue()) return false;
         if (completion.isStopped()) {
-            deliverStopped<Awaiter>(typename HasReturnStopped<Promise>::type{});
+            deliverStopped(awaiter, typename HasReturnStopped<Promise>::type{});
             next = awaitFinalSuspend();
         } else {
-            deliverError<Awaiter>(std::move(completion).error(),
-                                  typename HasReturnError<Promise>::type{});
+            deliverError(awaiter, std::move(completion).error(),
+                         typename HasReturnError<Promise>::type{});
             next = awaitFinalSuspend();
         }
         return true;
     }
 
-    template <class Awaiter> void deliverStopped(std::true_type) noexcept {
-        resetAwaiterAs<Awaiter>();
+    template <class Awaiter>
+    void deliverStopped(Awaiter& awaiter, std::true_type) noexcept {
+        resetAwaiterAs(awaiter);
         destroyBody();
         promise().return_stopped();
     }
 
     // promise 没有 return_stopped()：已停止既不是值，也不是能抛进协程体的错误。
     template <class Awaiter>
-    [[noreturn]] void deliverStopped(std::false_type) noexcept {
+    [[noreturn]] void deliverStopped(Awaiter&, std::false_type) noexcept {
         CO2_CONTRACT_FAIL("a stopped completion reached a promise that has no "
                           "return_stopped()");
     }
 
     template <class Awaiter>
-    void deliverError(Error&& error, std::true_type) noexcept {
-        resetAwaiterAs<Awaiter>();
+    void deliverError(Awaiter& awaiter, Error&& error, std::true_type) noexcept {
+        resetAwaiterAs(awaiter);
         destroyBody();
         promise().return_error(std::move(error));
     }
@@ -259,7 +277,7 @@ template <class Promise, class Params, class Body> struct FrameCore {
     // step 的 catch——awaiter 与局部由那里销毁，promise 收到 unhandled_exception()。为
     // 标准写的 promise 因此照常工作。禁用异常时没有这条退路，是契约违规。
     template <class Awaiter>
-    [[noreturn]] void deliverError(Error&& error, std::false_type) {
+    [[noreturn]] void deliverError(Awaiter&, Error&& error, std::false_type) {
         CO2_DETAIL_RAISE_OR_FAIL(error, "an error completion reached a promise that has "
                                         "no return_error()");
     }
@@ -280,33 +298,36 @@ template <class Promise, class Params, class Body> struct FrameCore {
 struct BodyBase {};
 
 // ---- promise 构造：能用参数副本构造就传入，否则默认构造 ----
+//
+// 都返回 new 表达式给出的指针：它直接指向新建的 promise，ramp 用它而不必再从存储
+// launder 一次。
 
 // 宏生成的参数列表以它收尾，这样 0 个参数时也没有悬空逗号。
 struct NoMoreParams {};
 
 template <class Promise, class... Params>
-void constructPromiseAt(void* const at, std::true_type, Params&... params) {
-    ::new (at) Promise(params...);
+Promise* constructPromiseAt(void* const at, std::true_type, Params&... params) {
+    return ::new (at) Promise(params...);
 }
 
 template <class Promise, class... Params>
-void constructPromiseAt(void* const at, std::false_type, Params&...) {
-    ::new (at) Promise();
+Promise* constructPromiseAt(void* const at, std::false_type, Params&...) {
+    return ::new (at) Promise();
 }
 
 template <class Promise, class Tuple, std::size_t... Index>
-void constructPromiseFromTuple(void* const at, Tuple& params,
-                               std::index_sequence<Index...>) {
-    constructPromiseAt<Promise>(
+Promise* constructPromiseFromTuple(void* const at, Tuple& params,
+                                   std::index_sequence<Index...>) {
+    return constructPromiseAt<Promise>(
         at, std::is_constructible<Promise, decltype(std::get<Index>(params))...>{},
         std::get<Index>(params)...);
 }
 
 // 末尾实参是 NoMoreParams；其余是参数副本的左值。
 template <class Promise, class... Args>
-void constructPromise(void* const at, Args&&... args) {
+Promise* constructPromise(void* const at, Args&&... args) {
     auto params = std::forward_as_tuple(args...);
-    constructPromiseFromTuple<Promise>(
+    return constructPromiseFromTuple<Promise>(
         at, params, std::make_index_sequence<sizeof...(Args) - 1U>{});
 }
 
@@ -319,8 +340,8 @@ auto constructPromiseFor(Params& params, void* const at, int)
 }
 
 template <class Promise, class Params>
-void constructPromiseFor(Params&, void* const at, long) {
-    ::new (at) Promise();
+Promise* constructPromiseFor(Params&, void* const at, long) {
+    return ::new (at) Promise();
 }
 
 // ---- 分配：promise 的 operator new / operator delete /
@@ -509,8 +530,10 @@ struct CoroutineFrame
     // 分配并初始化帧：参数副本 → promise（能用参数副本构造就传入）→ 局部（Body）。
     // `makeParams(void*)` 在给定地址上构造参数副本：帧先分配，参数再直接移动进去。
     // 返回空表示分配失败且 promise 提供了 get_return_object_on_allocation_failure。
+    // 成功时 `promise` 是构造 promise 的 new 表达式给出的指针，ramp 直接用它。
     template <class MakeParams>
-    static CoroutineFrame* create(MakeParams&& makeParams, Allocator const& allocator) {
+    static CoroutineFrame* create(MakeParams&& makeParams, Allocator const& allocator,
+                                  Promise*& promise) {
         static_assert(
             std::is_standard_layout<CoroutineFrame>::value,
             "the coroutine frame must stay standard-layout so that the header, "
@@ -544,9 +567,11 @@ struct CoroutineFrame
 
         makeParams(static_cast<void*>(frame->core.paramsStorage));
         rollback.paramsBuilt = true;
-        constructPromiseFor<Promise>(frame->core.params(), frame->core.prefix.promise, 0);
+        auto& params = frame->core.params();
+        promise =
+            constructPromiseFor<Promise>(params, frame->core.prefix.promise.address(), 0);
         rollback.promiseBuilt = true;
-        ::new (static_cast<void*>(frame->core.bodyStorage)) Body(frame->core.params());
+        ::new (static_cast<void*>(frame->core.bodyStorage)) Body(params);
         rollback.frame = nullptr;
 
         frame->core.bodyAlive = true;
@@ -556,6 +581,7 @@ struct CoroutineFrame
     // 运行到下一个挂起点。catch 块就是标准协程体变换里的那个 catch；step 只在初始挂起点
     // 之后运行（第一条语句是 initial awaiter 的 await_resume），此时
     // initial-await-resume-called 恒为真，所以这里没有"重新抛出"的分支。
+    // Body 在这里 launder 一次（core.body()），整步复用这个引用。
     static FrameHeader* step(FrameHeader* const header) {
         auto* const frame = fromHeader(header);
         auto& core = frame->core;
@@ -635,7 +661,7 @@ using DefaultFrameAllocator = std::allocator<unsigned char>;
 
 // 帧已分配：get_return_object → co_await initial_suspend。
 template <class Return, class Promise, class Params, class Body, class Allocator>
-Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame) {
+Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise& promise) {
     using Core = FrameCore<Promise, Params, Body>;
     auto& core = frame.core;
 
@@ -646,9 +672,9 @@ Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame) {
         }
     } guard{&core.prefix.header};
 
-    auto returned = core.promise().get_return_object();
+    auto returned = promise.get_return_object();
     auto& initial = core.slot.template emplace<typename Core::InitialAwaiter>(
-        getAwaiter(core.promise().initial_suspend()));
+        getAwaiter(promise.initial_suspend()));
     if (initial.await_ready()) {
         guard.header = nullptr;
         core.handle()
@@ -672,9 +698,9 @@ Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame) {
 // promise 提供 get_return_object_on_allocation_failure 时交出失败对象。
 template <class Return, class Promise, class Params, class Body, class Allocator>
 Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
-                          std::true_type) {
+                          Promise* const promise, std::true_type) {
     if (frame == nullptr) return Promise::get_return_object_on_allocation_failure();
-    return runRamp<Return>(*frame);
+    return runRamp<Return>(*frame, *promise);
 }
 
 // 没有失败对象：标准假定分配函数以抛出报告失败，返回空是未定义行为。这里报告契约
@@ -682,11 +708,11 @@ Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* cons
 // （异常直接传给调用方）；以返回空报告失败的 allocator 两种构建下都会走到。
 template <class Return, class Promise, class Params, class Body, class Allocator>
 Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
-                          std::false_type) {
+                          Promise* const promise, std::false_type) {
     if (frame == nullptr)
         CO2_CONTRACT_FAIL("co2 coroutine frame allocation returned null, and the promise "
                           "has no get_return_object_on_allocation_failure()");
-    return runRamp<Return>(*frame);
+    return runRamp<Return>(*frame, *promise);
 }
 
 // `makeParams(void*)` 在帧内给定的地址上构造 Params（宏生成：把函数参数转发进去）。
@@ -694,9 +720,9 @@ template <class Return, class Promise, class Body, class Params, class MakeParam
           class Allocator>
 Return startCoroutine(MakeParams&& makeParams, Allocator const& allocator) {
     using Frame = CoroutineFrame<Promise, Params, Body, Allocator>;
-    return startCoroutineWith<Return>(
-        Frame::create(std::forward<MakeParams>(makeParams), allocator),
-        typename Frame::HasFailureObject{});
+    Promise* promise = nullptr;
+    auto* const frame = Frame::create(std::forward<MakeParams>(makeParams), allocator, promise);
+    return startCoroutineWith<Return>(frame, promise, typename Frame::HasFailureObject{});
 }
 
 } // namespace detail

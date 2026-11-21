@@ -102,6 +102,10 @@ namespace detail {
 // 按标准要经 std::launder 才能访问——对任何 T 都是如此，不只是含 const 或引用成员的
 // 类型。主流编译器目前不会因为缺少它误编译，这是规范层面的加固。C++14 没有 launder，
 // 也没有这条规则，退化为恒等函数。
+//
+// 它不是免费的：GCC 对 launder 的结果做不了存储转发与别名分析。热路径上只在取回对象
+// 时调用一次、之后复用引用，能不经字节存储的地方（union 成员、new 表达式的结果）就不
+// 调用，见 FrameCore 的"launder 的次数"。
 template <class T> inline T* launderPointer(T* const pointer) noexcept {
 #if defined(__cpp_lib_launder) && __cpp_lib_launder >= 201606L
     return std::launder(pointer);
