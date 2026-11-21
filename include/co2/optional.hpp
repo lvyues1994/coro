@@ -21,7 +21,9 @@
 //     只有基本保证），因此 opt = *opt 这类自别名赋值、root = *root->next 这类"来源归
 //     自己所有"的赋值都是安全的；T 既不能移动也不能复制构造时退回"先销毁再构造"，
 //     这时不支持这两种别名（只删除了移动构造的 T 用复制，仍然安全）。从别的类型赋值
-//     （opt = 42）先销毁再直接构造，value 不能引用 *this 内部。先销毁再构造时构造一抛
+//     （opt = 42）在 T(U) 不抛、或 T 的移动与复制都可能抛时先销毁再直接构造，value 不能
+//     引用 *this 内部；T(U) 可能抛而 T 能不抛地移动或复制时（std::string 收 const char*）
+//     先构造替换对象，构造抛出时保留旧值（codex5#3）。先销毁再构造时构造一抛
 //     optional 就空了；先构造替换对象时它抛出目标仍有值，但只在这次构造没改动来源时才是
 //     原来的值——自移动 opt = std::move(*opt) 的来源就是目标，移动构造先改动来源再抛出，
 //     留下的就是改动后的值，这时只有基本保证（codex4#4）。
@@ -85,10 +87,27 @@ template <class T> struct optional {
         std::integral_constant<bool, std::is_move_constructible<T>::value ||
                                          std::is_copy_constructible<T>::value>;
 
-    // 从值赋值时是否先构造替换对象：只在值的类型就是 T 时（codex4#2，见 operator=(U&&)）。
+    // 把替换对象放进存储的那一步发生在旧值销毁之后，它若抛出 optional 就空了，所以挑
+    // 不会抛的路（codex3#1）：移动不抛就移动；否则复制不抛就复制（复制 noexcept、移动
+    // 可能抛的 T 因此仍有强保证）；两者都可能抛时用移动（不可移动时用复制），只剩基本
+    // 保证——抛出后 optional 为空。要强保证就得在旧值还活着时构造好新值放在别处，
+    // 存储只有一份，做不到；std::optional 在这里改用 T 的赋值运算符，co2 有意不用
+    // （它不保证别名安全）。
+    using CommitSource = typename std::conditional<
+        not std::is_nothrow_move_constructible<T>::value &&
+            (std::is_nothrow_copy_constructible<T>::value ||
+             not std::is_move_constructible<T>::value),
+        T const&, T&&>::type;
+
+    // 从值赋值时是否先构造替换对象（见 operator=(U&&)）：值的类型就是 T 时总是（别名
+    // 安全，codex4#2）；别的类型只在"由它构造 T 可能抛出、而把替换对象放进存储不会抛"
+    // 时（codex5#3）——这时多一次不抛的移动 / 复制，换来构造抛出时旧值原样保留。
     template <class U>
     using StagesValueOf = std::integral_constant<
-        bool, Relocatable::value && std::is_same<typename std::decay<U>::type, T>::value>;
+        bool, Relocatable::value &&
+                  (std::is_same<typename std::decay<U>::type, T>::value ||
+                   (not std::is_nothrow_constructible<T, U&&>::value &&
+                    std::is_nothrow_constructible<T, CommitSource>::value))>;
 
   public:
     // 下面三个构造函数都先委托给 optional()，再在函数体里构造元素（codex5#2）：元素构造
@@ -153,11 +172,20 @@ template <class T> struct optional {
     // 值初始化的 T——{} 到 int 是恒等转换，会胜过 operator=(optional&&)。opt = 5 照常走
     // 转换构造加移动赋值。
     //
-    // 只有 U 就是 T 时才先构造替换对象（opt = *opt、root = **root->next 这类别名只可能
-    // 出现在同类型上）；U 是别的类型（opt = 42、opt = "text"）时与 cb51fc2 一样先销毁再
-    // 直接构造（codex4#2）：不多一次 T 的复制 / 移动，T(U) 不抛时赋值就不抛。代价是
-    // value 不能引用 *this 内部的其他类型的对象（opt = opt->name，name 不是 T）——
-    // 要先复制出来。
+    // 已有值时怎么赋（StagesValueOf）：
+    //   - U 就是 T：先构造替换对象（opt = *opt、root = **root->next 这类别名只可能出现
+    //     在同类型上），异常保证见 assignOver。
+    //   - U 是别的类型、T(U) 不抛（opt = 42 给 T(int) noexcept 的 T）：与 cb51fc2 一样先
+    //     销毁再直接构造（codex4#2），不多一次 T 的复制 / 移动，赋值不抛。
+    //   - U 是别的类型、T(U) 可能抛、T 的移动（或复制）不抛（opt = "text" 给
+    //     std::string，或一个向 const char* 转换时会抛的对象）：先构造替换对象再不抛地
+    //     放进去（codex5#3）。构造抛出时旧值原样保留（强保证，与 1b6ab7a 之前相同），代价
+    //     是多一次不抛的移动。
+    //   - 其余（T(U) 可能抛、T 的移动与复制也都可能抛）：先销毁再直接构造，只有基本保证——
+    //     构造抛出后 optional 为空。先构造替换对象也救不了：放进存储那一步同样可能抛、
+    //     同样留下空的 optional，还多一次可能抛的搬运。
+    // 直接构造的两种情形里，value 不能引用 *this 内部的其他类型的对象
+    // （opt = opt->name，name 不是 T）——要先复制出来。
     template <class U = T,
               class = typename std::enable_if<
                   std::is_constructible<T, U&&>::value &&
@@ -221,18 +249,6 @@ template <class T> struct optional {
         reset();
         construct(static_cast<CommitSource>(replacement));
     }
-
-    // 把替换对象放进存储的那一步发生在旧值销毁之后，它若抛出 optional 就空了，所以挑
-    // 不会抛的路（codex3#1）：移动不抛就移动；否则复制不抛就复制（复制 noexcept、移动
-    // 可能抛的 T 因此仍有强保证）；两者都可能抛时用移动（不可移动时用复制），只剩基本
-    // 保证——抛出后 optional 为空。要强保证就得在旧值还活着时构造好新值放在别处，
-    // 存储只有一份，做不到；std::optional 在这里改用 T 的赋值运算符，co2 有意不用
-    // （它不保证别名安全）。
-    using CommitSource = typename std::conditional<
-        not std::is_nothrow_move_constructible<T>::value &&
-            (std::is_nothrow_copy_constructible<T>::value ||
-             not std::is_move_constructible<T>::value),
-        T const&, T&&>::type;
 
     // T 既不能移动也不能复制（std::atomic、带互斥量的类型）：只能先销毁再构造，不支持
     // value 引用 *this 内部。这类类型本来也拿不出"自身的一部分"去构造另一个自己。

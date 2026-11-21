@@ -599,6 +599,24 @@ void aThrowingSelfMoveKeepsTheOptionalEngaged() {
     }
     CHECK(changing.has_value());
 }
+
+// codex5#3：与目标无关、构造 T 时抛出的别的类型。std::string 能不抛地移动，所以先构造
+// 替换对象：抛出时旧值原样保留。
+struct ConvertsOrThrows {
+    operator char const*() const { throw 44; } // 有意隐式
+};
+
+void aThrowingConversionKeepsTheOldValue() {
+    co2::optional<std::string> text{std::string{"original"}};
+    auto thrown = 0;
+    try {
+        text = ConvertsOrThrows{};
+    } catch (int const value) {
+        thrown = value;
+    }
+    CHECK(thrown == 44);
+    CHECK(text.has_value() and *text == "original");
+}
 #endif
 
 // ---- 历轮：等待（codex2#1、codex2#5、codex3#3、codex#8 / codex2#7） ----
@@ -725,6 +743,7 @@ int main() {
     optionalAssignmentsKeepTheirGuarantees();
 #if CO2_HAS_EXCEPTIONS
     aThrowingSelfMoveKeepsTheOptionalEngaged();
+    aThrowingConversionKeepsTheOldValue();
 #endif
     awaitsKeepTheirGuarantees();
     std::cout << "regression guard tests passed\n";
