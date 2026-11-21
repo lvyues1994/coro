@@ -47,7 +47,9 @@ template <class T> struct AsyncGeneratorPromise {
 
     // 声明构造函数是为了让它不是聚合类型：C++20 起聚合可以用圆括号初始化，协程的第一个
     // 参数若是句柄，就会被拿去初始化 consumer——生成器一开始就像有一个未完成的 next()。
-    AsyncGeneratorPromise() = default;
+    // 用户提供的空构造函数（codex6 扫描）：ramp 以 Promise() 构造 promise，那是值初始化；
+    // = default 时先把整个 promise（含结果存储）清零。成员都有自己的初始化。
+    AsyncGeneratorPromise() noexcept {}
 
     ~AsyncGeneratorPromise() {
         if (ending == Ending::error) failure.destroy();

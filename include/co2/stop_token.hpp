@@ -289,13 +289,16 @@ struct stop_source {
 template <class Callback> struct stop_callback : private detail::StopCallbackNode {
     using callback_type = Callback;
 
+    // callback 用圆括号初始化，与 std::stop_callback 的"direct-non-list-initializes"一致，
+    // 也与约束里的 is_constructible 一致（codex6 扫描）：花括号会在 Callback 带
+    // initializer_list 构造函数时选中它。
+
     template <class C, class = typename std::enable_if<
                            std::is_constructible<Callback, C>::value>::type>
     explicit stop_callback(stop_token const& token_, C&& callback_) noexcept(
         std::is_nothrow_constructible<Callback, C>::value)
-        : detail::StopCallbackNode{&invokeThunk}, token{token_}, callback{
-                                                                     std::forward<C>(
-                                                                         callback_)} {
+        : detail::StopCallbackNode{&invokeThunk}, token{token_},
+          callback(std::forward<C>(callback_)) {
         attach();
     }
 
@@ -304,7 +307,7 @@ template <class Callback> struct stop_callback : private detail::StopCallbackNod
     explicit stop_callback(stop_token&& token_, C&& callback_) noexcept(
         std::is_nothrow_constructible<Callback, C>::value)
         : detail::StopCallbackNode{&invokeThunk}, token{std::move(token_)},
-          callback{std::forward<C>(callback_)} {
+          callback(std::forward<C>(callback_)) {
         attach();
     }
 

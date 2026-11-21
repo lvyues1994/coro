@@ -1077,6 +1077,59 @@ void resultsOfAListStayWhatTheyAre() {
 #endif
 }
 
+// ---- codex6 扫描：库内部对用户类型的花括号初始化 ----
+//
+// 与 codex6#2 同一类：用户类型带"什么都能装"的 initializer_list 构造函数时，花括号初始化
+// 选中它，而不是应当调用的那个构造函数。stop_callback 的回调（std::stop_callback 规定
+// direct-non-list-initialization）与帧里 allocator 的转换（allocator 要求的 A(a)）。
+
+bool callbackFromList = false;
+
+struct ListCallback {
+    bool fromList = false;
+    ListCallback(std::initializer_list<AcceptsAnything>) noexcept : fromList{true} {}
+    explicit ListCallback(int*) noexcept {}
+    void operator()() const noexcept { callbackFromList = fromList; }
+};
+
+int allocatorsFromList = 0;
+
+template <class Value> struct ListAllocator {
+    using value_type = Value;
+    ListAllocator() noexcept = default;
+    ListAllocator(std::initializer_list<AcceptsAnything>) noexcept {
+        ++allocatorsFromList;
+    }
+    template <class U> ListAllocator(ListAllocator<U> const&) noexcept {}
+    Value* allocate(std::size_t const count) {
+        return static_cast<Value*>(::operator new(count * sizeof(Value)));
+    }
+    void deallocate(Value* const pointer, std::size_t) noexcept {
+        ::operator delete(pointer);
+    }
+    friend bool operator==(ListAllocator, ListAllocator) noexcept { return true; }
+    friend bool operator!=(ListAllocator, ListAllocator) noexcept { return false; }
+};
+
+auto allocatesWithAList(ListAllocator<char> allocator)
+    CO2_BEG_WITH_ALLOCATOR(co2::Task<int>, allocator, ()) {
+    CO2_RETURN(3);
+}
+CO2_END
+
+void libraryInitialisationOfUserTypesIsNotAList() {
+    int marker = 0;
+    co2::stop_source source;
+    {
+        co2::stop_callback<ListCallback> const callback{source.get_token(), &marker};
+        source.request_stop();
+    }
+    CHECK(not callbackFromList);
+    allocatorsFromList = 0;
+    CHECK(*co2::syncWait(allocatesWithAList(ListAllocator<char>{})) == 3);
+    CHECK(allocatorsFromList == 0);
+}
+
 // ---- codex6#5：被委托的默认构造函数是用户提供的 ----
 //
 // MoveOnlyFunction 的转换构造与 ResultStorage 的移动构造委托给默认构造函数（codex5
@@ -1120,5 +1173,6 @@ int main() {
     awaitsKeepTheirGuarantees();
     macroNamesDoNotChangeTheMeaningOfUserNames();
     resultsOfAListStayWhatTheyAre();
+    libraryInitialisationOfUserTypesIsNotAList();
     std::cout << "regression guard tests passed\n";
 }

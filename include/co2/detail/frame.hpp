@@ -521,14 +521,14 @@ struct FrameLayout {
     alignas(FrameAllocator) unsigned char allocatorStorage[sizeof(FrameAllocator)];
 
     void storeAllocator(FrameAllocator const& allocator) noexcept {
-        ::new (static_cast<void*>(allocatorStorage)) FrameAllocator{allocator};
+        ::new (static_cast<void*>(allocatorStorage)) FrameAllocator(allocator);
     }
 
     // 取走副本并结束它在帧里的生命周期。
     FrameAllocator takeAllocator() noexcept {
         auto& stored = *::co2::detail::launderPointer(
             reinterpret_cast<FrameAllocator*>(allocatorStorage));
-        auto taken = FrameAllocator{std::move(stored)};
+        auto taken = FrameAllocator(std::move(stored));
         stored.~FrameAllocator();
         return taken;
     }
@@ -581,7 +581,10 @@ struct CoroutineFrame
             std::is_standard_layout<CoroutineFrame>::value,
             "the coroutine frame must stay standard-layout so that the header, "
             "the prefix and the frame share one address");
-        auto frameAllocator = FrameAllocator{allocator};
+        // 圆括号（codex6 扫描）：Allocator 与 FrameAllocator 不是同一个类型时，花括号会在
+        // FrameAllocator 带 initializer_list 构造函数时选中它，而不是 allocator 要求的
+        // 转换构造 A(a)。
+        auto frameAllocator = FrameAllocator(allocator);
         // 返回空：分配来源以返回空报告了失败，由 startCoroutineWith 决定交出失败对象还是
         // 报告契约违规。
         auto* const storage = allocate(frameAllocator);

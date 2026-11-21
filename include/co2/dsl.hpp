@@ -34,8 +34,10 @@
 #define CO2_DETAIL_CAPTURE_LVALUE(name) this->name,
 // Body 通过引用访问帧里的参数副本；引用类型的参数按引用折叠仍是同一个引用。
 #define CO2_DETAIL_CAPTURE_REF(name) CO2_DETAIL_PP_CAT(_co2_capture_type_, name) & name;
+// 圆括号：成员是引用，花括号与圆括号在这里等价；写成圆括号免得读者去想 initializer_list
+// 构造函数（codex6 扫描）。
 #define CO2_DETAIL_CAPTURE_BIND(name)                                                  \
-    , name { _co2_params.name }
+    , name(_co2_params.name)
 
 // 成员函数协程（CO2_BEG_MEMBER，object_parameter 为 1）多出的几处：隐式对象参数是第一个
 // 协程参数（[dcl.fct.def.coroutine]/4）。this 作为指针 `self` 存进参数副本，排在最前；
@@ -53,8 +55,7 @@
 #define CO2_DETAIL_SELF_BODY_MEMBER_0
 #define CO2_DETAIL_SELF_BODY_MEMBER_1 _co2_self_type const self;
 #define CO2_DETAIL_SELF_BODY_BIND_0
-#define CO2_DETAIL_SELF_BODY_BIND_1                                                    \
-    , self { _co2_params.self }
+#define CO2_DETAIL_SELF_BODY_BIND_1 , self(_co2_params.self)
 
 // 参数副本（_co2_capture_pack）与局部（_co2_body）是帧里两个独立的对象，这样销毁
 // 顺序才能与标准一致：局部 → promise → 参数副本。

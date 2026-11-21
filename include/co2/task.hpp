@@ -74,7 +74,9 @@ template <class T> struct TaskPromise {
 
     // 声明构造函数是为了让它不是聚合类型。聚合在 C++20 起可以用圆括号初始化，"能用参数
     // 副本构造 promise 就传入"的规则会因此拿协程的第一个参数去初始化 continuation。
-    TaskPromise() = default;
+    // 用户提供的空构造函数（codex6 扫描）：ramp 以 Promise() 构造 promise，那是值初始化；
+    // = default 时先把整个 promise（含结果存储）清零。成员都有自己的初始化。
+    TaskPromise() noexcept {}
     TaskPromise(TaskPromise const&) = delete;
     TaskPromise& operator=(TaskPromise const&) = delete;
 
