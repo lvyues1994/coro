@@ -29,6 +29,15 @@ template <class T> struct Uninitialized {
         return *::new (static_cast<void*>(bytes)) T(std::forward<Args>(args)...);
     }
 
+    // 同 construct，另在 placement new 所在的同一个完整表达式里把 built 置为真（codex5
+    // 扫描）：T 的构造函数要经隐式转换取实参、或 T 的复制 / 移动构造函数带默认实参时，
+    // 那个临时对象在 T 构造好之后才析构；它抛出时持有者要靠 built 知道 T 已经构造。
+    template <class... Args> void constructNoting(bool& built, Args&&... args) {
+        built = (static_cast<void>(::new (static_cast<void*>(bytes))
+                                       T(std::forward<Args>(args)...)),
+                 true);
+    }
+
     T& get() noexcept {
         return *::co2::detail::launderPointer(reinterpret_cast<T*>(bytes));
     }
@@ -48,6 +57,7 @@ template <> struct Uninitialized<void> {
     Uninitialized& operator=(Uninitialized const&) = delete;
 
     void construct() noexcept {}
+    void constructNoting(bool& built) noexcept { built = true; }
     void get() const noexcept {}
     void destroy() noexcept {}
 };

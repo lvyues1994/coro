@@ -49,10 +49,13 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
               class = typename std::enable_if<
                   not std::is_same<Decayed, MoveOnlyFunction>::value &&
                   IsCallableAs<R, Decayed, Args...>::value>::type>
-    MoveOnlyFunction(F&& callable) {
-        using Storage = StorageFor<Decayed>;
-        Storage::construct(storage, std::forward<F>(callable));
-        ops = Storage::table();
+    //
+    // 先委托给默认构造，ops 由 construct 在 placement new 所在的同一个完整表达式里写入
+    // （codex5 扫描，同 codex5#2 / #4）：F 的复制 / 移动构造函数若带默认实参，那个临时
+    // 对象在闭包构造好之后才析构。它抛出时本对象已经构造完成、ops 已经指向 F 的表，
+    // 析构函数照常销毁闭包。
+    MoveOnlyFunction(F&& callable) : MoveOnlyFunction() {
+        StorageFor<Decayed>::construct(storage, ops, std::forward<F>(callable));
     }
 
     MoveOnlyFunction(MoveOnlyFunction&& other) noexcept { takeFrom(other); }
@@ -108,8 +111,9 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
             return *::co2::detail::launderPointer(static_cast<F*>(slot));
         }
 
-        template <class G> static void construct(void* const slot, G&& callable) {
-            ::new (slot) F(std::forward<G>(callable));
+        template <class G>
+        static void construct(void* const slot, Ops const*& ops, G&& callable) {
+            ops = (static_cast<void>(::new (slot) F(std::forward<G>(callable))), table());
         }
 
         static R invoke(void* const slot, Args&&... args) {
@@ -137,8 +141,13 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
 
         // 经 HeapObject 分配：超对齐的 F（alignof > max_align_t）在 C++14 下 new F 拿不到
         // 足够的对齐，HeapObject 在块内手工对齐。
-        template <class G> static void construct(void* const slot, G&& callable) {
-            ::new (slot) F* {HeapObject<F>::create(std::forward<G>(callable))};
+        // 构造 F 时的临时对象在 HeapObject::create 里，由它的守卫处理；ops 照样与存指针
+        // 写在同一个表达式里，与内联版一致。
+        template <class G>
+        static void construct(void* const slot, Ops const*& ops, G&& callable) {
+            ops = (static_cast<void>(::new (slot) F* {
+                       HeapObject<F>::create(std::forward<G>(callable))}),
+                   table());
         }
 
         static R invoke(void* const slot, Args&&... args) {

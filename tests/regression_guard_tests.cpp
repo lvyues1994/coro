@@ -20,6 +20,7 @@
 #include "co2/completion.hpp"
 #include "co2/config.hpp"
 #include "co2/coroutine.hpp"
+#include "co2/detail/move_only_function.hpp"
 #include "co2/detail/result_storage.hpp"
 #include "co2/dsl.hpp"
 #include "co2/error.hpp"
@@ -518,6 +519,19 @@ auto takesSource(conversion_temporary::Source source) CO2_BEG(FromTicket, (sourc
 }
 CO2_END
 
+// MoveOnlyFunction（CallbackAwaitable 用它存 initiate）内联存放的闭包：不超过三个指针、
+// 移动不抛，复制构造带 Extra。（续体就地构造结果的那一处在 callback_tests：GCC 在
+// -fno-elide-constructors -O2 下对 CallbackAwaitable 的临时对象报 maybe-uninitialized
+// 误报，见 codex5 核验报告，所以不放进这个也以 -fno-elide-constructors 编译的文件。）
+struct CopiedCallable {
+    CopiedCallable() noexcept { ++live; }
+    CopiedCallable(CopiedCallable const&, Extra = {}) noexcept { ++live; }
+    CopiedCallable(CopiedCallable&&) noexcept { ++live; }
+    CopiedCallable& operator=(CopiedCallable const&) = delete;
+    ~CopiedCallable() { --live; }
+    int operator()() const noexcept { return 1; }
+};
+
 } // namespace default_argument
 
 #endif
@@ -595,6 +609,26 @@ void aThrowingTemporaryAfterConstructionLeavesNothingBehind() {
               takesSource(conversion_temporary::Source{});
           }) == 42);
     CHECK(livePromises == 0);
+
+    // codex5 扫描：ResultStorage 的移动构造、MoveOnlyFunction 的构造。
+    live = 0;
+    {
+        co2::detail::ResultStorage<Tracked> source;
+        source.emplace();
+        CHECK(thrownBy([&] {
+                  extraThrows = 1;
+                  co2::detail::ResultStorage<Tracked> const moved{std::move(source)};
+              }) == 43);
+    }
+    CHECK(live == 0);
+    {
+        CopiedCallable callable;
+        CHECK(thrownBy([&] {
+                  extraThrows = 1;
+                  co2::detail::MoveOnlyFunction<int()> const function{callable};
+              }) == 43);
+    }
+    CHECK(live == 0);
 
     // codex5#4：awaiter 槽的三条路。
     CHECK((awaitingCleansUp<TrackedAwaiter<8, alignof(void*)>>()));

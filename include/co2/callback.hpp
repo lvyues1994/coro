@@ -78,19 +78,26 @@ template <class T> struct Continuation {
 
     // 就地构造结果并完成等待。T 为 void 时不带参数。T 的构造抛出时记为错误：等待仍然
     // 完成，否则协程会永远挂在这个 await 上（续体已被 claim，不能再调）。
+    //
+    // T 构造好之后，同一完整表达式里的临时对象（隐式转换出的实参、T 的复制 / 移动构造
+    // 函数的默认实参）仍可能析构抛出（codex5 扫描）：built 已为真，先销毁 T 再把异常记为
+    // 错误——异常与值共用存储，不销毁就覆盖了一个活着的 T。与 Task 一样，值写入之后的
+    // 异常取代那个值。
     template <class... Args> void operator()(Args&&... args) const {
         CO2_CONTRACT_CHECK(operation != nullptr);
         operation->claim();
         unsigned outcome = CallbackAwaitable<T>::HasValue;
+        auto built = false;
 #if CO2_HAS_EXCEPTIONS
         try {
-            operation->constructValue(std::forward<Args>(args)...);
+            operation->constructValue(built, std::forward<Args>(args)...);
         } catch (...) {
+            if (built) operation->storage.value.destroy();
             operation->storeException(std::current_exception());
             outcome = CallbackAwaitable<T>::HasException;
         }
 #else
-        operation->constructValue(std::forward<Args>(args)...);
+        operation->constructValue(built, std::forward<Args>(args)...);
 #endif
         operation->complete(outcome);
     }
@@ -229,10 +236,11 @@ template <class T> struct CallbackAwaitable {
     // 成功路径：Storage 的构造函数没有激活任何成员，先在 value 的位置默认初始化一个
     // Uninitialized<T>（平凡默认构造，不清零、没有运行期代价）使它成为活动成员，再在
     // 其中构造 T。直接对未激活的成员调用 construct() 是在生存期之外调用成员函数。
-    template <class... Args> void constructValue(Args&&... args) {
+    // built 在构造 T 的同一个完整表达式里置位，见 Continuation::operator()。
+    template <class... Args> void constructValue(bool& built, Args&&... args) {
         auto* const slot = ::new (static_cast<void*>(std::addressof(storage.value)))
             detail::Uninitialized<T>;
-        slot->construct(std::forward<Args>(args)...);
+        slot->constructNoting(built, std::forward<Args>(args)...);
     }
 
     // 续体只能调用一次。
