@@ -1328,6 +1328,79 @@ void localsAndReferenceParametersSurviveSuspension() {
     CHECK(external == 20);
 }
 
+// ---------------------------------------------------------------------------
+// [stmt.return.coroutine]：co_return 先调 return_value / return_void，再 goto
+// final-suspend——体内仍存活的局部（栈上的、帧上的）全部在 final_suspend 之前、按声明的
+// 逆序析构。尤其是栈上局部的析构函数仍能读帧上局部，final_suspend 不挂起时帧此时
+// 还没有释放。
+
+std::vector<std::string> returnOrderEvents;
+
+struct ReturnOrderTask {
+    struct promise_type {
+        struct FinalAwaiter {
+            bool await_ready() const noexcept {
+                returnOrderEvents.emplace_back("final_suspend");
+                return true;
+            }
+            void await_suspend(co2::coroutine_handle<>) const noexcept {}
+            void await_resume() const noexcept {}
+        };
+
+        ReturnOrderTask get_return_object() noexcept { return {}; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        FinalAwaiter final_suspend() noexcept { return {}; }
+        void return_void() noexcept { returnOrderEvents.emplace_back("return_void"); }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept { std::abort(); }
+#endif
+    };
+};
+
+struct NamedLocal {
+    explicit NamedLocal(char const* name_, NamedLocal const* peer_ = nullptr) noexcept
+        : name{name_}, peer{peer_} {}
+    NamedLocal(NamedLocal const&) = delete;
+    NamedLocal& operator=(NamedLocal const&) = delete;
+    ~NamedLocal() {
+        std::string event = std::string{"~"} + name;
+        // 读的是帧上的另一个局部：帧若已释放，这里就是释放后使用（ASan 下直接报错）。
+        if (peer != nullptr) event += std::string{" sees "} + peer->name;
+        returnOrderEvents.push_back(event);
+    }
+
+    char const* name;
+    NamedLocal const* peer;
+};
+
+auto returnsFromANestedScope(bool early)
+    CO2_BEG(ReturnOrderTask, (early), NamedLocal frameLocal{"frame-local"};) {
+    NamedLocal outer{"outer", &frameLocal};
+    {
+        NamedLocal inner{"inner", &frameLocal};
+        if (early) CO2_RETURN();
+    }
+    returnOrderEvents.emplace_back("end of body");
+}
+CO2_END
+
+void coReturnDestroysEveryLocalBeforeFinalSuspend() {
+    returnOrderEvents.clear();
+    returnsFromANestedScope(true);
+    std::vector<std::string> const early{"return_void", "~inner sees frame-local",
+                                         "~outer sees frame-local", "~frame-local",
+                                         "final_suspend"};
+    CHECK(returnOrderEvents == early);
+
+    // 流出函数体的末尾：局部同样全部先于 final_suspend 析构。
+    returnOrderEvents.clear();
+    returnsFromANestedScope(false);
+    std::vector<std::string> const natural{"~inner sees frame-local", "end of body",
+                                           "~outer sees frame-local", "return_void",
+                                           "~frame-local", "final_suspend"};
+    CHECK(returnOrderEvents == natural);
+}
+
 } // namespace
 
 int main() {
@@ -1368,4 +1441,5 @@ int main() {
     byValueParametersAreMovedIntoTheFrameExactlyOnce();
     overAlignedFramesAreAlignedOnEveryAllocationPath();
     localsAndReferenceParametersSurviveSuspension();
+    coReturnDestroysEveryLocalBeforeFinalSuspend();
 }

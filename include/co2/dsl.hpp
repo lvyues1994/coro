@@ -104,6 +104,9 @@
         CO2_CONTRACT_FAIL("co2 coroutine resumed at an invalid suspend point");        \
         }                                                                              \
         _co2_context.returnVoidAtEnd();                                                \
+        /* 让标签总有引用（没有 CO2_RETURN 的协程不报 unused-label） */                \
+        goto _co2_final_suspend;                                                       \
+    _co2_final_suspend:                                                                \
         return _co2_context.enterFinalSuspend();                                       \
         }                                                                              \
         CO2_DETAIL_MSVC_WARNING_POP                                                    \
@@ -278,11 +281,16 @@
 #define CO2_DETAIL_RETURN_EMPTY(...) _co2_context.promise().return_void()
 #define CO2_DETAIL_RETURN_VALUE(...) _co2_context.promise().return_value(__VA_ARGS__)
 
-// co_return [e]：return_void / return_value，然后 co_await final_suspend。
+// co_return [e]：return_void / return_value，然后离开协程体作用域，再 co_await
+// final_suspend（[stmt.return.coroutine]/2：co_return 之后是 goto final-suspend，体内
+// 局部在 final_suspend 之前析构）。用 goto 而不是 return：return 的操作数先于体内普通
+// 局部的析构求值，enterFinalSuspend() 会先销毁帧局部、甚至释放整个帧，之后那些栈上的
+// 局部才析构——顺序颠倒，引用帧局部的守卫会碰到已销毁/已释放的对象。goto 跳出所有
+// 嵌套块，按正常顺序析构栈上的局部，然后在 CO2_END 的标签处进入 final_suspend。
 #define CO2_RETURN(...)                                                                \
     do {                                                                               \
         CO2_DETAIL_PP_IF(CO2_DETAIL_PP_IS_EMPTY(__VA_ARGS__), CO2_DETAIL_RETURN_EMPTY, \
                          CO2_DETAIL_RETURN_VALUE)                                      \
         (__VA_ARGS__);                                                                 \
-        return _co2_context.enterFinalSuspend();                                       \
+        goto _co2_final_suspend;                                                       \
     } while (false)
