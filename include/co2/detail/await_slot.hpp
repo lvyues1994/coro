@@ -69,8 +69,8 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
     }
 
     // 类型已知的复位：await 正常结束时生成的代码知道 awaiter 的类型，直接析构，不经函数
-    // 指针。前置条件：槽里是一个 T。
-    template <class T> void resetAs() noexcept { resetAs<T>(get<T>()); }
+    // 指针。前置条件：槽里是一个 T。内联且平凡析构时直接空操作，不必先 get<T>()。
+    template <class T> void resetAs() noexcept { resetAsNoArg<T>(NeedsNoDestroy<T>{}); }
 
     // 同上，调用方手里已经有 emplace() / get() 返回的那个对象时，直接析构它，不再从
     // 存储重新求一次指针。
@@ -87,6 +87,12 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
     using NeedsNoDestroy =
         std::integral_constant<bool, AwaitSlotInline<Capacity, T>::value &&
                                          std::is_trivially_destructible<T>::value>;
+
+    template <class T> void resetAsNoArg(std::true_type) noexcept {}
+
+    template <class T> void resetAsNoArg(std::false_type) noexcept {
+        resetAsImpl<T>(get<T>(), std::false_type{});
+    }
 
     template <class T> void resetAsImpl(T&, std::true_type) noexcept {}
 

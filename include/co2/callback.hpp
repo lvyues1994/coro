@@ -259,8 +259,16 @@ template <class T> struct CallbackAwaitable {
 
     // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。移动构造抛出
     // 时对象保留、HasValue 不清，析构函数仍会清理。
-    T take(std::false_type) {
+    T take(std::false_type) { return takeImpl(std::is_move_constructible<T>{}); }
+
+    T takeImpl(std::true_type) {
         T result(std::move(storage.value.get()));
+        dropValue();
+        return result;
+    }
+
+    T takeImpl(std::false_type) {
+        T const result(storage.value.get());
         dropValue();
         return result;
     }

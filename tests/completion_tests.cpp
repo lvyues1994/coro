@@ -1029,8 +1029,8 @@ void anUnrelatedGetAwaiterInTheAwaitablesNamespaceIsIgnored() {
 
 #if CO2_CPLUSPLUS >= 201703L
 // operator_co_await 按值交出一个删除了移动构造、只能复制的 awaiter（codex3#3）。C++17
-// 起纯右值直接初始化 asResult 的内层，不需要移动；包装搬进帧时退回复制。C++14 里这样
-// 的类型本来就无法按值返回，所以只在 C++17 起测。
+// 起纯右值直接初始化 asResult 的内层，不需要移动；包装搬进帧时退回复制。C++14 中
+// 下面的 return CopyOnlyAwaiter{} 会选中已删除的移动构造函数。
 struct CopyOnlyAwaiter {
     CopyOnlyAwaiter() = default;
     CopyOnlyAwaiter(CopyOnlyAwaiter const&) = default;

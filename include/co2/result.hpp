@@ -1,5 +1,6 @@
 #pragma once
 
+#include <initializer_list>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -24,7 +25,33 @@ struct Unit {
     friend bool operator!=(Unit, Unit) noexcept { return false; }
 };
 
+template <class T> struct Result;
+
+namespace detail {
+// Result<std::initializer_list<E>> 的内部载荷传递载体：构造函数私有且仅对 Result
+// 开放，避免把 std::reference_wrapper 等外部类型暴露成公开构造函数。
+template <class List> struct ResultListCarrier {
+    List value;
+    operator List() const noexcept { return value; }
+
+  private:
+    template <class> friend struct ::co2::Result;
+    explicit ResultListCarrier(List const list) noexcept : value(list) {}
+};
+
+template <class T> struct ResultValueArgument { using type = T; };
+template <class E> struct ResultValueArgument<std::initializer_list<E>> {
+    using Element = E;
+    using List = std::initializer_list<E>;
+    using type = ResultListCarrier<List>;
+};
+} // namespace detail
+
 template <class T> struct Result {
+  private:
+    using ValueArgument = typename detail::ResultValueArgument<T>::type;
+
+  public:
     static_assert(std::is_object<T>::value && not std::is_array<T>::value,
                   "co2::Result<T> requires void or a non-array object type");
     static_assert(not std::is_const<T>::value && not std::is_volatile<T>::value,
@@ -35,22 +62,38 @@ template <class T> struct Result {
 
     using value_type = T;
 
-    // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。Result 自己的
-    // 委托与内部构造同样用圆括号（codex6#2）：T 是 std::initializer_list<E> 时
-    // Result(T) 就是 Result 的 initializer_list 构造函数，E 能由 Stopped / Error 构造
-    // （E = std::any，或带模板构造函数的类型）时 Result{Stopped{}} 选中它——委托给自己；
-    // Result{Error{code}} 把错误包成了值。
+    // 普通载荷保留非模板的按值构造及其重载优先级。列表视图经下面的构造函数传进来：
+    // 此处的形参用包装类型，避免 Result{error} 优先把错误收进单元素列表。
     //
     // 放进值的三个构造函数都先委托给"已停止"，再在函数体里构造值，state 与 placement new
     // 写在同一个完整表达式里（codex5#5）：T 的移动 / 复制构造函数若带默认实参，那个临时
     // 对象在值构造好之后才析构。它抛出时委托的构造函数已经完成，析构函数照常运行，state
     // 已是 value，值被销毁；不委托时构造函数异常退出，析构函数不运行，值漏了。
-    Result(T value) noexcept(std::is_nothrow_move_constructible<T>::value)
+    Result(ValueArgument value) noexcept(std::is_nothrow_move_constructible<T>::value)
         : Result(Stopped{}) {
         state = (static_cast<void>(::new (static_cast<void*>(
                      std::addressof(storage.value))) T(std::move(value))),
                  State::value);
     }
+
+    // 已有的列表或显式的嵌套列表按 T 接收，参数类型不参与模板推导。
+    template <class U = T>
+    Result(typename detail::ResultValueArgument<U>::List const& values) noexcept
+        : Result(ValueArgument(values)) {}
+
+    // 空的 {} 仍表示空列表，普通默认构造仍不可用。CopyDisabled 没有可用的构造函数。
+    template <class U = T, class = typename detail::ResultValueArgument<U>::List>
+    Result(std::initializer_list<detail::CopyDisabled>) noexcept : Result(T{}) {}
+
+    // 保留 Result<initializer_list<int>>{1, 2}。从裸列表推导实际元素类型，
+    // 可隐式转为 Error 的元素留给错误构造函数。需要逐元素转换时可传入已构造的 T，
+    // 其底层数组必须活过结果的使用。
+    template <class U = T, class E = typename detail::ResultValueArgument<U>::Element,
+              typename std::enable_if<std::is_same<T, std::initializer_list<E>>::value &&
+                                          not std::is_convertible<E, Error>::value &&
+                                          not std::is_convertible<E&, Error>::value,
+                                      int>::type = 0>
+    Result(std::initializer_list<E>&& values) noexcept : Result(ValueArgument(values)) {}
 
     Result(Error error) noexcept : state{State::error} {
         ::new (static_cast<void*>(std::addressof(storage.error))) Error{std::move(error)};
@@ -186,6 +229,10 @@ template <class T> struct Result {
     } storage;
     State state;
 };
+
+#if CO2_CPLUSPLUS >= 201703L
+template <class T> Result(T) -> Result<T>;
+#endif
 
 template <> struct Result<void> {
     using value_type = void;

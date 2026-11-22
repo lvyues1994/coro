@@ -50,12 +50,13 @@ Promise                                        ← 紧随其后（FramePrefix，
 局部（_co2_body）
 程序计数器、局部存活标志
 AwaitSlot（awaiter 槽：默认内联 8 个指针宽度，超出退化为堆）
-Allocator（只有带状态的 allocator 才在帧里留副本）
+Allocator（按需保留调用方分配器的副本）
 ```
 
-帧里没有用不上的固定开销：空的 allocator（`std::allocator`）不占空间，释放时重新构造
-一个；awaiter 槽的内联容量可以按 promise 特化（`detail::AwaitStorageSize`），生成器体内
-禁止 `co_await`，它的槽只有 2 个指针宽度。x86-64 上 `Task<int>(int)` 的帧是 176 字节，
+空的分配器若可无异常默认构造且实例可互换（如 `std::allocator`），帧里省去副本。
+释放时从重建或保存的原分配器重新绑定到帧类型。awaiter 槽的内联容量可以按 promise
+特化（`detail::AwaitStorageSize`）。生成器体内禁止 `co_await`，它的槽只有 2 个指针宽度。
+x86-64 上 `Task<int>(int)` 的帧是 176 字节，
 `Generator<int>(int)` 带一个 `int` 局部是 144 字节。
 
 构造顺序 参数副本 → promise → 局部；销毁顺序 awaiter → 局部 → promise → 参数副本，

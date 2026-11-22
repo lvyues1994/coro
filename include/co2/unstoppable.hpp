@@ -60,8 +60,8 @@ template <class Awaitable> struct Unstoppable {
 
     detail::UnstoppableAwaiter<detail::AwaiterOf<Awaitable>> operator_co_await() && {
         return detail::UnstoppableAwaiter<detail::AwaiterOf<Awaitable>>{
-            detail::AwaiterOf<Awaitable>{
-                detail::getAwaiter(std::forward<Awaitable>(awaitable))}};
+            detail::AwaiterOf<Awaitable>(
+                ::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)))};
     }
 };
 

@@ -110,7 +110,7 @@ template <class Promise, class Params, class Body> struct FrameCore {
     //     launder；ramp 用构造它的 new 表达式给出的指针。
     //   - Body 每一步在 step 入口 launder 一次，整步只用这一个引用。
     //   - awaiter：emplace 返回 new 表达式给出的引用，await_ready / await_suspend 用它；
-    //     恢复点 launder 一次，await_completion、await_resume 与复位都用这一个。
+    //     恢复点用同一类型从槽里取回 awaiter。
 
     Promise& promise() noexcept {
         return prefix.promise.get();
@@ -146,7 +146,11 @@ template <class Promise, class Params, class Body> struct FrameCore {
     void resetAwaiter() noexcept { slot.reset(); }
 
     // await 正常结束：awaiter 的类型已知，直接析构（平凡析构的内联 awaiter 是空操作）。
-    // 传入的是 emplaceAwaiter() / awaiter() 已经给出的那个对象。
+    // 传入的是 emplaceAwaiter() / awaiter() 已经给出的那个对象；无参重载供不知道地址时用。
+    template <class Awaiter> void resetAwaiterAs() noexcept {
+        slot.template resetAs<Awaiter>();
+    }
+
     template <class Awaiter> void resetAwaiterAs(Awaiter& awaiter) noexcept {
         slot.template resetAs<Awaiter>(awaiter);
     }
@@ -170,6 +174,17 @@ template <class Promise, class Params, class Body> struct FrameCore {
 
     // 掉出协程末尾：有 return_void 就调用它；没有时标准是未定义行为，这里报告契约违规。
     void returnVoidAtEnd() { returnVoidAtEnd(0); }
+
+    // CO2_RETURN 的非空实参直接交给 promise，保留花括号、位域和重载决议。
+    // 空实参在协程的词法作用域内调用 return_void，再接受宏末尾的空参数列表。
+    struct EmptyReturn { void return_value() const noexcept {} };
+    template <class F> Promise& returnTarget(std::false_type, F) noexcept {
+        return promise();
+    }
+    template <class F> EmptyReturn returnTarget(std::true_type, F callVoid) {
+        callVoid(promise());
+        return {};
+    }
 
     // 离开协程体作用域：销毁局部。Body 正在执行自己的成员函数时也可以调用，只要之后
     // 不再访问它的成员。
@@ -468,7 +483,7 @@ template <class Frame, class Promise, class FrameAllocator> struct FrameMemory {
     }
 
     static void* allocateFrom(FrameAllocator& allocator, std::true_type) {
-        auto bytes = ByteAllocator{allocator};
+        ByteAllocator bytes(allocator);
         return ByteTraits::allocate(bytes, blockSize());
     }
 
@@ -505,56 +520,58 @@ template <class Frame, class Promise, class FrameAllocator> struct FrameMemory {
 
     static void deallocateTo(void* const block, FrameAllocator& allocator,
                              std::true_type) noexcept {
-        auto bytes = ByteAllocator{allocator};
+        ByteAllocator bytes(allocator);
         ByteTraits::deallocate(bytes, static_cast<unsigned char*>(block), blockSize());
     }
 };
 
 // ---- 完整的帧 ----
 
-// 帧的数据成员：核心 + allocator 的副本（释放帧时要用）。allocator 是空类型且可默认构造
-// 时（std::allocator、无状态的自定义 allocator）不保存副本——这类 allocator 的实例可以
-// 互换，释放时重新构造一个即可，帧因此不必为一个空对象多占一个对齐单位。
-template <class Core, class FrameAllocator, bool StatelessAllocator>
+// C++14 的 allocator_traits 可能没有 is_always_equal。此时沿用标准的回退规则，
+// 先看分配器自己的声明，再以空类型为默认值。
+template <class A>
+auto allocatorAlwaysEqual(Rank<2>) -> typename std::allocator_traits<A>::is_always_equal;
+template <class A> auto allocatorAlwaysEqual(Rank<1>) -> typename A::is_always_equal;
+template <class A> auto allocatorAlwaysEqual(Rank<0>) -> std::is_empty<A>;
+
+template <class A>
+using CanRebuildAllocator = std::integral_constant<
+    bool, std::is_empty<A>::value && std::is_nothrow_default_constructible<A>::value &&
+              decltype(::co2::detail::allocatorAlwaysEqual<A>(Rank<2>{}))::value>;
+
+// 保存调用方的分配器。空分配器可无异常重建且实例可互换时，帧里省去这份副本。
+// 此处只看原类型：重绑定类型可能依赖 sizeof(Frame)，要等到帧定义完整后才实例化。
+template <class Core, class Allocator, bool Rebuild = CanRebuildAllocator<Allocator>::value>
 struct FrameLayout {
     Core core;
-    alignas(FrameAllocator) unsigned char allocatorStorage[sizeof(FrameAllocator)];
+    alignas(Allocator) unsigned char allocatorStorage[sizeof(Allocator)];
 
-    void storeAllocator(FrameAllocator const& allocator) noexcept {
-        ::new (static_cast<void*>(allocatorStorage)) FrameAllocator(allocator);
+    void storeAllocator(Allocator const& allocator) noexcept {
+        ::new (static_cast<void*>(allocatorStorage)) Allocator(allocator);
     }
 
     // 取走副本并结束它在帧里的生命周期。
-    FrameAllocator takeAllocator() noexcept {
-        auto& stored = *::co2::detail::launderPointer(
-            reinterpret_cast<FrameAllocator*>(allocatorStorage));
-        auto taken = FrameAllocator(std::move(stored));
-        stored.~FrameAllocator();
+    Allocator takeAllocator() noexcept {
+        auto& stored =
+            *::co2::detail::launderPointer(reinterpret_cast<Allocator*>(allocatorStorage));
+        auto taken = Allocator(std::move(stored));
+        stored.~Allocator();
         return taken;
     }
 };
 
-template <class Core, class FrameAllocator>
-struct FrameLayout<Core, FrameAllocator, true> {
+template <class Core, class Allocator> struct FrameLayout<Core, Allocator, true> {
     Core core;
 
-    void storeAllocator(FrameAllocator const&) noexcept {}
-    FrameAllocator takeAllocator() noexcept { return FrameAllocator{}; }
+    void storeAllocator(Allocator const&) noexcept {}
+    Allocator takeAllocator() noexcept { return Allocator(); }
 };
-
-template <class Allocator>
-using IsStatelessAllocator =
-    std::integral_constant<bool, std::is_empty<Allocator>::value &&
-                                     std::is_default_constructible<Allocator>::value>;
 
 // 帧本身没有自己的数据成员，全部在 FrameLayout 里：标准布局类与它唯一带数据的基类共用
 // 地址，帧头 → 前缀 → 核心 → 帧 这条"首成员"链不变。
 template <class Promise, class Params, class Body, class Allocator>
 struct CoroutineFrame
-    : FrameLayout<FrameCore<Promise, Params, Body>,
-                  typename std::allocator_traits<Allocator>::template rebind_alloc<
-                      CoroutineFrame<Promise, Params, Body, Allocator>>,
-                  IsStatelessAllocator<Allocator>::value> {
+    : FrameLayout<FrameCore<Promise, Params, Body>, Allocator> {
     using Core = FrameCore<Promise, Params, Body>;
     using FrameAllocator = typename std::allocator_traits<
         Allocator>::template rebind_alloc<CoroutineFrame>;
@@ -592,7 +609,7 @@ struct CoroutineFrame
 
         // 默认初始化：只构造 AwaitSlot，字节数组保持未初始化。
         auto* const frame = ::new (static_cast<void*>(storage)) CoroutineFrame;
-        frame->storeAllocator(frameAllocator);
+        frame->storeAllocator(allocator);
         frame->core.prefix.header = FrameHeader{&destroy, &step, FrameState::suspended};
         frame->core.suspendPoint = SuspendPoint{};
         frame->core.bodyAlive = false;
@@ -605,6 +622,7 @@ struct CoroutineFrame
             bool promiseBuilt;
             ~Rollback() {
                 if (frame == nullptr) return;
+                frame->core.destroyBody();
                 if (promiseBuilt) frame->core.promise().~Promise();
                 if (params.built) frame->core.params().~Params();
                 release(frame);
@@ -618,10 +636,13 @@ struct CoroutineFrame
         promise = ::co2::detail::constructPromiseFor<Promise>(
             params, frame->core.prefix.promise.address(), 0);
         rollback.promiseBuilt = true;
-        ::new (static_cast<void*>(frame->core.bodyStorage)) Body(params);
+        // 与 ParamsSlot 同理：Body 的构造函数若带默认实参，其临时对象在 Body 构造好之后
+        // 才析构，它抛出时 bodyAlive 必须已置真，Rollback 才能先销毁 Body 再销毁 promise。
+        frame->core.bodyAlive =
+            (static_cast<void>(::new (static_cast<void*>(frame->core.bodyStorage))
+                                   Body(params)),
+             true);
         rollback.frame = nullptr;
-
-        frame->core.bodyAlive = true;
         return frame;
     }
 
@@ -691,9 +712,10 @@ struct CoroutineFrame
 
     // 结束帧对象自身的生命周期并释放内存。
     static void release(CoroutineFrame* const frame) noexcept {
-        auto allocatorCopy = frame->takeAllocator();
+        auto const allocator = frame->takeAllocator();
+        FrameAllocator frameAllocator(allocator);
         frame->~CoroutineFrame();
-        Memory::deallocate(frame, allocatorCopy);
+        Memory::deallocate(frame, frameAllocator);
     }
 };
 

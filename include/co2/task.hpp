@@ -191,6 +191,18 @@ template <class T> struct TaskPromise {
         return takeValue(std::is_void<T>{});
     }
 
+    // 直接把值就地构造进支持 emplace() 的接收方（如 RootResult）：避免经过按值返回，
+    // 让删除了移动构造、只能复制的 T 在 C++14 下也能走通 syncWait / join()。
+    template <class Receiver, class U = T>
+    void emplaceValueInto(Receiver& receiver) {
+        if (state != TaskState::value) failToGiveValue();
+        using Source = typename std::conditional<std::is_move_constructible<U>::value,
+                                                 U&&, U const&>::type;
+        receiver.emplace(static_cast<Source>(storage.value));
+        storage.value.~U();
+        state = TaskState::empty;
+    }
+
     coroutine_handle<> continuation;
     TaskStorage<T> storage;
     EnvStopToken stopToken; // 根持有引用；被等待的子 Task 借用等待者的
@@ -227,7 +239,18 @@ template <class T> struct TaskPromise {
 
     // 移动构造抛出时值留在原处、state 不变，析构函数仍会清理。
     template <class U = T> U takeValue(std::false_type) {
+        return takeValueImpl<U>(std::is_move_constructible<U>{});
+    }
+
+    template <class U> U takeValueImpl(std::true_type) {
         U result(std::move(storage.value));
+        storage.value.~U();
+        state = TaskState::empty;
+        return result;
+    }
+
+    template <class U> U takeValueImpl(std::false_type) {
+        U const result(storage.value);
         storage.value.~U();
         state = TaskState::empty;
         return result;
@@ -467,7 +490,9 @@ struct TaskAccess {
   private:
     template <class T>
     static RootResult<T> takeRootResult(Task<T>& task, std::false_type) {
-        return RootResult<T>{takeResult(task)};
+        RootResult<T> result;
+        task.handle.promise().emplaceValueInto(result);
+        return result;
     }
 
     static RootResult<void> takeRootResult(Task<void>& task, std::true_type) {

@@ -7,7 +7,7 @@
 // 内联掉，只有 -O0 才在链接时报出来。
 
 // codex6#2 的护栏把 std::initializer_list 放进 Result：GCC 在库里放置构造它的地方提醒
-// 底层数组不随之延长生存期。护栏只用"已停止"与"错误"两种状态，不碰值。
+// 底层数组不随之延长生存期。值用例让底层数组活过 Result。
 #if defined(__GNUC__) && not defined(__clang__)
 #pragma GCC diagnostic ignored "-Winit-list-lifetime"
 #endif
@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -24,6 +25,7 @@
 #include <type_traits>
 
 #include "co2/as_result.hpp"
+#include "co2/callback.hpp"
 #include "co2/completion.hpp"
 #include "co2/config.hpp"
 #include "co2/coroutine.hpp"
@@ -36,6 +38,7 @@
 #include "co2/stop_token.hpp"
 #include "co2/sync_wait.hpp"
 #include "co2/task.hpp"
+#include "co2/unstoppable.hpp"
 #include "co2/when_all.hpp"
 
 #if CO2_CPLUSPLUS >= 201703L
@@ -1062,6 +1065,71 @@ struct MacroNameMember {
     CO2_END
 };
 
+// 函数式宏可以和参数同名。捕获引用、绑定 self 时应保持它们是标识符。
+#define testMin(a, b) ((a) < (b) ? (a) : (b))
+#define self(a, b) testMin(a, b)
+struct MacroCapture {
+    int offset = 2;
+    auto add(int testMin) const CO2_BEG_MEMBER(co2::Task<int>, (testMin)) {
+        CO2_RETURN(self->offset + testMin);
+    }
+    CO2_END
+};
+#undef self
+#undef testMin
+
+struct FriendReader {
+    struct Ready {
+        friend struct FriendReader;
+      private:
+        bool await_ready() const noexcept { return true; }
+      public:
+        void await_suspend(co2::coroutine_handle<>) const noexcept {}
+        int await_resume() const noexcept { return 42; }
+    };
+
+    auto read() const CO2_BEG_MEMBER(co2::Task<int>, (), int value{};) {
+        CO2_AWAIT_SET(value, Ready{});
+        CO2_RETURN(value);
+    }
+    CO2_END
+};
+
+#if CO2_CPLUSPLUS >= 202002L
+// 每次替换默认模板实参都可能产生新的闭包类型。在帧取回 awaiter 之前检查类型，
+// 这样即使宏再次重复推导，测试也只报告类型不一致。
+template <class Tag> struct TaggedReady : co2::suspend_never {
+    TaggedReady() = default;
+    template <class Other> TaggedReady(TaggedReady<Other> const&) noexcept {}
+};
+template <class Tag = decltype([] {})> TaggedReady<Tag> makeTaggedReady() { return {}; }
+
+using TestFrameCore = co2::detail::FrameCore<co2::Task<void>::promise_type, int, int>;
+struct TypeCheckingFrame : TestFrameCore {
+    template <class T> static constexpr int typeId = 0;
+    int const* storedType = nullptr;
+
+    template <class T, class V> T& emplaceAwaiter(V&& value) {
+        storedType = &typeId<T>;
+        return TestFrameCore::emplaceAwaiter<T>(std::forward<V>(value));
+    }
+    template <class T> T& awaiter() {
+        CHECK(storedType == &typeId<T>);
+        return TestFrameCore::awaiter<T>();
+    }
+    CO2_DETAIL_MSVC_WARNING_PUSH_DISABLE(4702 4063)
+    co2::detail::FrameHeader* run() {
+        auto& _co2_context = *this;
+        switch (suspendPoint) {
+        case co2::detail::SuspendPoint{}:
+            CO2_DETAIL_AWAIT_UNTRANSFORMED(static_cast<void>, makeTaggedReady(), __LINE__);
+        }
+        return nullptr;
+    }
+    CO2_DETAIL_MSVC_WARNING_POP
+};
+#endif
+
 void macroNamesDoNotChangeTheMeaningOfUserNames() {
     CHECK(*co2::syncWait(readsBuilt(42)) == 42);
     CHECK(*co2::syncWait(readsAt(&macroNameMarker)) == 7);
@@ -1075,31 +1143,46 @@ void macroNamesDoNotChangeTheMeaningOfUserNames() {
     CHECK(*co2::syncWait(resumesIntoAStackResumed()) == 11);
     MacroNameMember const member{};
     CHECK(*co2::syncWait(member.readsBuilt(12)) == 42);
+    MacroCapture const capture{};
+    CHECK(*co2::syncWait(capture.add(40)) == 42);
+    FriendReader const reader{};
+    CHECK(*co2::syncWait(reader.read()) == 42);
+#if CO2_CPLUSPLUS >= 202002L
+    TypeCheckingFrame frame{};
+    CHECK(frame.run() == nullptr);
+#endif
 }
 
-// ---- codex6#2：Result 的内部构造不选 initializer_list 构造函数 ----
-//
-// T 是 std::initializer_list<E>、E 能由任何类型构造（C++17 的 std::any，或下面带模板
-// 构造函数的 AcceptsAnything）时，Result(T) 是 Result 的 initializer_list 构造函数。
-// 内部的花括号构造曾选中它：Result{Stopped{}} 委托给自己（编不过或无穷递归），
-// Result{Error{code}} 与 asResult 里的 ResultType{Error{...}} 把错误包成了值。
+// 列表元素可从任意类型构造时，公开和内部的错误、停止、复制构造仍须保留状态。
 
 struct AcceptsAnything {
     template <class U> AcceptsAnything(U const&) noexcept {}
 };
 
+struct ValueOrError {
+    operator int() const;
+    operator co2::Error() const;
+};
+static_assert(not std::is_constructible<co2::Result<int>, ValueOrError>::value,
+              "conversions to a value and to an error must remain ambiguous");
 
 template <class List> void checkResultOfAList() {
     using R = co2::Result<List>;
     CHECK(R::stopped().isStopped());
     CHECK(R(legacy_codes::timed_out).hasError());
-    auto const failed = R(co2::Error{std::make_error_code(std::errc::io_error)});
-    CHECK(failed.hasError());
-    auto const copied = failed;
+    auto const code = std::make_error_code(std::errc::io_error);
+    R const failed{co2::Error{code}};
+    CHECK(failed.hasError() and failed.error().code() == code);
+    CHECK(R{legacy_codes::timed_out}.hasError());
+    R const copied{failed};
     CHECK(copied.hasError());
-    auto moved = R::stopped();
-    auto const movedTo = std::move(moved);
+    R moved{R::stopped()};
+    R const movedTo{std::move(moved)};
     CHECK(movedTo.isStopped());
+    List const values{1, 2};
+    R const success{values};
+    CHECK(success.hasValue() and success.value().begin() == values.begin());
+    CHECK(R{}.value().size() == 0U);
 }
 
 #if CO2_HAS_EXCEPTIONS
@@ -1127,8 +1210,19 @@ CO2_END
 
 void resultsOfAListStayWhatTheyAre() {
     checkResultOfAList<std::initializer_list<AcceptsAnything>>();
+    using Numbers = co2::Result<std::initializer_list<int>>;
+    static_assert(not std::is_default_constructible<Numbers>::value,
+                  "an empty list is a value, not a default constructor");
+    CHECK((Numbers{1, 2}.value().size() == 2));
+    CHECK(Numbers{{}}.value().size() == 1);
+    using Codes = co2::Result<std::initializer_list<std::error_code>>;
+    CHECK(Codes{std::make_error_code(std::errc::io_error)}.hasError());
 #if CO2_CPLUSPLUS >= 201703L
     checkResultOfAList<std::initializer_list<std::any>>();
+    std::initializer_list<int> const values{3, 4};
+    co2::Result deduced(values);
+    static_assert(std::is_same<decltype(deduced), Numbers>::value, "deduce list payload");
+    CHECK(deduced.value().begin() == values.begin());
 #endif
 #if CO2_HAS_EXCEPTIONS
     auto isError = false;
@@ -1154,30 +1248,41 @@ struct ListCallback {
     void operator()() const noexcept { callbackFromList = fromList; }
 };
 
-int allocatorsFromList = 0;
+int allocatedWith = 0;
+int deallocatedWith = 0;
 
 template <class Value> struct ListAllocator {
     using value_type = Value;
-    ListAllocator() noexcept = default;
-    ListAllocator(std::initializer_list<AcceptsAnything>) noexcept {
-        ++allocatorsFromList;
-    }
-    template <class U> ListAllocator(ListAllocator<U> const&) noexcept {}
+    int resource;
+    explicit ListAllocator(int id) noexcept : resource{id} {}
+    ListAllocator(std::initializer_list<AcceptsAnything>) noexcept : resource{0} {}
+    template <class U> ListAllocator(ListAllocator<U> const& other) noexcept
+        : resource{other.resource} {}
     Value* allocate(std::size_t const count) {
+        allocatedWith = resource;
         return static_cast<Value*>(::operator new(count * sizeof(Value)));
     }
     void deallocate(Value* const pointer, std::size_t) noexcept {
+        deallocatedWith = resource;
         ::operator delete(pointer);
     }
-    friend bool operator==(ListAllocator, ListAllocator) noexcept { return true; }
-    friend bool operator!=(ListAllocator, ListAllocator) noexcept { return false; }
+    friend bool operator==(ListAllocator a, ListAllocator b) noexcept {
+        return a.resource == b.resource;
+    }
+    friend bool operator!=(ListAllocator a, ListAllocator b) noexcept { return !(a == b); }
 };
 
-auto allocatesWithAList(ListAllocator<char> allocator)
-    CO2_BEG_WITH_ALLOCATOR(co2::Task<int>, allocator, ()) {
-    CO2_RETURN(3);
+template <std::size_t Alignment> auto allocatesWithAList(ListAllocator<char> allocator)
+    CO2_BEG_WITH_ALLOCATOR(co2::Task<int>, allocator, (), alignas(Alignment) char n{3};) {
+    CO2_RETURN(n);
 }
 CO2_END
+
+template <std::size_t Alignment> void checkFrameAllocator() {
+    allocatedWith = deallocatedWith = -1;
+    CHECK(*co2::syncWait(allocatesWithAList<Alignment>(ListAllocator<char>(42))) == 3);
+    CHECK(allocatedWith == 42 and deallocatedWith == 42);
+}
 
 void libraryInitialisationOfUserTypesIsNotAList() {
     int marker = 0;
@@ -1187,9 +1292,8 @@ void libraryInitialisationOfUserTypesIsNotAList() {
         source.request_stop();
     }
     CHECK(not callbackFromList);
-    allocatorsFromList = 0;
-    CHECK(*co2::syncWait(allocatesWithAList(ListAllocator<char>{})) == 3);
-    CHECK(allocatorsFromList == 0);
+    checkFrameAllocator<1>();
+    checkFrameAllocator<2 * alignof(std::max_align_t)>();
 }
 
 // ---- codex6#5：被委托的默认构造函数是用户提供的 ----
@@ -1217,6 +1321,301 @@ static_assert(HasUserProvidedDefault<co2::detail::ResultStorage<SixtyFourBytes>>
               "ResultStorage() must be user-provided: delegating to it must not zero "
               "the value storage");
 
+// ---- 帧分配器的重绑定与重建 ----
+
+template <class T> struct TestAllocatorBase {
+    using value_type = T;
+    explicit TestAllocatorBase() noexcept = default;
+    T* allocate(std::size_t n) { return std::allocator<T>{}.allocate(n); }
+    void deallocate(T* p, std::size_t n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+};
+
+template <class T, class U>
+bool operator==(TestAllocatorBase<T> const&, TestAllocatorBase<U> const&) noexcept {
+    return true;
+}
+template <class T, class U>
+bool operator!=(TestAllocatorBase<T> const&, TestAllocatorBase<U> const&) noexcept {
+    return false;
+}
+
+int allocatorDefaultConstructions = 0;
+int allocatorRvalueRebinds = 0;
+
+// 只有调用方传入的 char 分配器可默认构造，重绑定类型需要完整的帧。
+template <class T, class AlwaysEqual = std::true_type,
+          class NothrowDefault = std::true_type>
+struct RebindOnlyAllocator : TestAllocatorBase<T> {
+    static_assert(sizeof(T) > 0, "allocator needs its complete value type");
+    using is_always_equal = AlwaysEqual;
+    template <class U = T,
+              class = typename std::enable_if<std::is_same<U, char>::value>::type>
+    RebindOnlyAllocator() noexcept(NothrowDefault::value) {
+        ++allocatorDefaultConstructions;
+    }
+    template <class U>
+    RebindOnlyAllocator(RebindOnlyAllocator<U, AlwaysEqual, NothrowDefault> const&) noexcept {}
+    template <class U>
+    RebindOnlyAllocator(RebindOnlyAllocator<U, AlwaysEqual, NothrowDefault>&&) noexcept {
+        ++allocatorRvalueRebinds;
+    }
+};
+
+// C++17 起为聚合类型，空花括号会尝试用复制列表初始化调用基类的 explicit 构造。
+template <class T> struct AggregateAllocator : TestAllocatorBase<T> {
+    template <class U> operator AggregateAllocator<U>() const noexcept {
+        return AggregateAllocator<U>();
+    }
+};
+
+template <class A> auto frameWithAllocator(A allocator)
+    CO2_BEG_WITH_ALLOCATOR(co2::Task<int>, allocator, ()) { CO2_RETURN(42); }
+CO2_END
+
+void releasingAFrameRebindsTheOriginalAllocator() {
+    CHECK(co2::syncWait(frameWithAllocator(RebindOnlyAllocator<char>())) == 42);
+    CHECK(co2::syncWait(frameWithAllocator(AggregateAllocator<char>())) == 42);
+
+    // 任一条件不满足就保留分配器。只在调用处默认构造一次，释放时使用那一份的副本。
+    allocatorDefaultConstructions = 0;
+    using NotAlwaysEqual = RebindOnlyAllocator<char, std::false_type>;
+    CHECK(co2::syncWait(frameWithAllocator(NotAlwaysEqual())) == 42);
+    CHECK(allocatorDefaultConstructions == 1);
+    allocatorDefaultConstructions = 0;
+    using MayThrow = RebindOnlyAllocator<char, std::true_type, std::false_type>;
+    CHECK(co2::syncWait(frameWithAllocator(MayThrow())) == 42);
+    CHECK(allocatorDefaultConstructions == 1);
+    CHECK(allocatorRvalueRebinds == 0);
+}
+
+// ---- F1：CoroutineFrame::create 中 Body 构造后的默认实参临时对象析构抛出 ----
+
+#if CO2_HAS_EXCEPTIONS
+namespace body_default_arg_throw {
+
+int liveBodies = 0;
+
+struct ThrowingDefault {
+    ~ThrowingDefault() noexcept(false) { throw 91; }
+};
+
+struct EmptyParams {};
+
+struct CountingPromise {
+    co2::suspend_always initial_suspend() const noexcept { return {}; }
+    co2::suspend_always final_suspend() const noexcept { return {}; }
+    void return_void() const noexcept {}
+    void unhandled_exception() const noexcept {}
+};
+
+struct ThrowingDefaultBody {
+    explicit ThrowingDefaultBody(EmptyParams&, ThrowingDefault const& = {}) noexcept {
+        ++liveBodies;
+    }
+    ~ThrowingDefaultBody() { --liveBodies; }
+    co2::detail::FrameHeader*
+    operator()(co2::detail::FrameCore<CountingPromise, EmptyParams,
+                                      ThrowingDefaultBody>&) noexcept {
+        return nullptr;
+    }
+};
+
+void aThrowingBodyDefaultArgumentStillDestroysBody() {
+    using Frame = co2::detail::CoroutineFrame<CountingPromise, EmptyParams,
+                                              ThrowingDefaultBody,
+                                              co2::detail::DefaultFrameAllocator>;
+    liveBodies = 0;
+    co2::detail::ParamsSlot slot{};
+    CountingPromise* promise = nullptr;
+    auto caught = 0;
+    auto makeParams = [&slot] {
+        slot.built = (static_cast<void>(::new (slot.at) EmptyParams()), true);
+    };
+    try {
+        (void)Frame::create(makeParams, slot, co2::detail::DefaultFrameAllocator{},
+                            promise);
+    } catch (int const value) {
+        caught = value;
+    }
+    CHECK(caught == 91);
+    CHECK(liveBodies == 0);
+}
+
+} // namespace body_default_arg_throw
+#endif
+
+// ---- F2：unstoppable 构造内层 awaiter 不选 initializer_list，也不受 ADL getAwaiter 劫持 ----
+
+struct ListAwaiter {
+    bool fromList = false;
+    ListAwaiter() noexcept = default;
+    ListAwaiter(ListAwaiter const&) noexcept = default;
+    ListAwaiter(ListAwaiter&&) noexcept = default;
+    ListAwaiter(std::initializer_list<AcceptsAnything>) noexcept : fromList{true} {}
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    bool await_resume() const noexcept { return fromList; }
+};
+
+auto awaitsUnstoppableListAwaiter() CO2_BEG(co2::Task<bool>, (), bool fromList = true;) {
+    CO2_AWAIT_SET(fromList, co2::unstoppable(ListAwaiter{}));
+    CO2_RETURN(fromList);
+}
+CO2_END
+
+auto awaitsUnstoppableHijackReady() CO2_BEG(co2::Task<int>, (), hijack::Value got{0};) {
+    CO2_AWAIT_SET(got, co2::unstoppable(hijack::Ready{}));
+    CO2_RETURN(got.number);
+}
+CO2_END
+
+void unstoppableAvoidsListInitialisationAndAdlGetAwaiter() {
+    CHECK(not *co2::syncWait(awaitsUnstoppableListAwaiter()));
+    auto const callsBefore = hijack::calls;
+    CHECK(*co2::syncWait(awaitsUnstoppableHijackReady()) == 5);
+    CHECK(hijack::calls == callsBefore);
+}
+
+// ---- F3：重载 / 删除 operator& 的自定义 promise ----
+
+struct AddressProofTask {
+    struct promise_type {
+        promise_type() noexcept = default;
+        void operator&() const = delete;
+        AddressProofTask get_return_object() noexcept {
+            return AddressProofTask{
+                co2::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        co2::suspend_always initial_suspend() const noexcept { return {}; }
+        co2::suspend_always final_suspend() const noexcept { return {}; }
+        void return_value(int const v) noexcept { value = v; }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() const noexcept {}
+#endif
+        int value = 0;
+    };
+
+    explicit AddressProofTask(co2::coroutine_handle<promise_type> const h) noexcept
+        : handle{h} {}
+    AddressProofTask(AddressProofTask&& other) noexcept : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    ~AddressProofTask() {
+        if (handle) handle.destroy();
+    }
+
+    co2::coroutine_handle<promise_type> handle;
+};
+
+auto returnsWithDeletedAddressOf() CO2_BEG(AddressProofTask, ()) { CO2_RETURN(77); }
+CO2_END
+
+void fromPromiseIgnoresOverloadedOrDeletedAddressOf() {
+    auto task = returnsWithDeletedAddressOf();
+    task.handle.resume();
+    CHECK(task.handle.done());
+    CHECK(task.handle.promise().value == 77);
+    auto const roundTrip =
+        co2::coroutine_handle<AddressProofTask::promise_type>::from_promise(
+            task.handle.promise());
+    CHECK(roundTrip == task.handle);
+}
+
+// ---- F4：ResultStorage 与 syncWait 对 CopyOnly 及"复制不抛、移动会抛"类型的支持 ----
+
+struct CopyOnlyValue {
+    int number;
+    explicit CopyOnlyValue(int const n) noexcept : number{n} {}
+    CopyOnlyValue(CopyOnlyValue const&) noexcept = default;
+    CopyOnlyValue(CopyOnlyValue&&) = delete;
+    CopyOnlyValue& operator=(CopyOnlyValue const&) = delete;
+};
+
+struct CopyOnlyRefAwaiter {
+    CopyOnlyValue value{63};
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    CopyOnlyValue const& await_resume() const noexcept { return value; }
+};
+
+int resultStorageThrowingMoves = 0;
+
+struct CopyNoexceptMoveThrows {
+    int number;
+    explicit CopyNoexceptMoveThrows(int const n) noexcept : number{n} {}
+    CopyNoexceptMoveThrows(CopyNoexceptMoveThrows const& other) noexcept
+        : number{other.number} {}
+    CopyNoexceptMoveThrows(CopyNoexceptMoveThrows&& other) noexcept(false)
+        : number{other.number} {
+        ++resultStorageThrowingMoves;
+#if CO2_HAS_EXCEPTIONS
+        throw 55;
+#endif
+    }
+    CopyNoexceptMoveThrows& operator=(CopyNoexceptMoveThrows const&) = delete;
+};
+
+void resultStorageAndSyncWaitSupportCopyOnlyAndNothrowCopyCommit() {
+    auto const synced = co2::syncWait(CopyOnlyRefAwaiter{});
+    CHECK(synced.has_value() and synced->number == 63);
+
+    resultStorageThrowingMoves = 0;
+    co2::detail::ResultStorage<CopyNoexceptMoveThrows> storage;
+    storage.emplace(1);
+    CopyNoexceptMoveThrows const next{29};
+    storage = next;
+    CHECK(storage.hasValue() and storage.get().number == 29);
+    CHECK(resultStorageThrowingMoves == 0);
+}
+
+struct CopyOnlyValueAwaiter : co2::suspend_never {
+    CopyOnlyValue await_resume() const noexcept {
+        CopyOnlyValue const value{64};
+        return value;
+    }
+};
+
+auto copyOnlyTask() CO2_BEG(co2::Task<CopyOnlyValue>, ()) { CO2_RETURN(65); }
+CO2_END
+
+#if CO2_CPLUSPLUS >= 201703L
+auto awaitsCopyOnlyTask()
+    CO2_BEG(co2::Task<int>, (), co2::detail::ResultStorage<CopyOnlyValue> result;) {
+    CO2_AWAIT_SET(result, copyOnlyTask());
+    CO2_RETURN(result.get().number);
+}
+CO2_END
+#endif
+
+void copyOnlyResultsReachTheirConsumers() {
+    CHECK(co2::syncWait(copyOnlyTask())->number == 65);
+    CHECK(co2::syncWait(CopyOnlyValueAwaiter{})->number == 64);
+
+    co2::detail::ResultStorage<CopyOnlyValue> result;
+    result.emplace(1);
+    result = CopyOnlyValue{23};
+    result = std::move(result.get());
+    CHECK(result.get().number == 23);
+
+#if CO2_CPLUSPLUS >= 201703L
+    CopyOnlyValueAwaiter borrowed;
+    CHECK(co2::syncWait(borrowed)->number == 64);
+    CHECK(co2::syncWait(awaitsCopyOnlyTask()) == 65);
+    auto const callback = co2::syncWait(co2::fromCallback<CopyOnlyValue>(
+        [](co2::Continuation<CopyOnlyValue> done) { done(66); }));
+    CHECK(callback->number == 66);
+#endif
+}
+
+// ---- F5：Result<std::initializer_list<int>> 不对外暴露 std::reference_wrapper 构造 ----
+
+static_assert(
+    not std::is_convertible<
+        std::reference_wrapper<std::initializer_list<int> const>,
+        co2::Result<std::initializer_list<int>>>::value,
+    "Result<initializer_list<E>> must not expose std::reference_wrapper as a public "
+    "constructor");
+
 } // namespace
 
 int main() {
@@ -1231,10 +1630,16 @@ int main() {
 #if CO2_HAS_EXCEPTIONS
     aThrowingSelfMoveKeepsTheOptionalEngaged();
     aThrowingConversionKeepsTheOldValue();
+    body_default_arg_throw::aThrowingBodyDefaultArgumentStillDestroysBody();
 #endif
     awaitsKeepTheirGuarantees();
     macroNamesDoNotChangeTheMeaningOfUserNames();
     resultsOfAListStayWhatTheyAre();
     libraryInitialisationOfUserTypesIsNotAList();
+    releasingAFrameRebindsTheOriginalAllocator();
+    unstoppableAvoidsListInitialisationAndAdlGetAwaiter();
+    fromPromiseIgnoresOverloadedOrDeletedAddressOf();
+    resultStorageAndSyncWaitSupportCopyOnlyAndNothrowCopyCommit();
+    copyOnlyResultsReachTheirConsumers();
     std::cout << "regression guard tests passed\n";
 }

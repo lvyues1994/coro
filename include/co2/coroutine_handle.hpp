@@ -155,7 +155,7 @@ template <class Promise> Promise& promiseOf(FrameHeader* const header) noexcept 
 }
 
 template <class Promise> FrameHeader* headerOfPromise(Promise& promise) noexcept {
-    auto* const bytes = reinterpret_cast<unsigned char*>(&promise) -
+    auto* const bytes = reinterpret_cast<unsigned char*>(std::addressof(promise)) -
                         offsetof(FramePrefix<Promise>, promise);
     return reinterpret_cast<FrameHeader*>(bytes);
 }

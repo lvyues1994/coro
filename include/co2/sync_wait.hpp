@@ -108,7 +108,7 @@ template <class R, class Awaitable>
 auto awaitableToTask(Awaitable awaitable)
     CO2_BEG((Task<R>), (awaitable), ResultStorage<R> result;) {
     CO2_AWAIT_SET(result, std::forward<Awaitable>(awaitable));
-    CO2_RETURN(result.take());
+    CO2_RETURN(result.moveOrCopy());
 }
 CO2_END
 

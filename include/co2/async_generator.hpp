@@ -40,8 +40,9 @@ template <class T> struct AsyncGenerator;
 namespace detail {
 
 template <class T> struct AsyncGeneratorPromise {
-    static_assert(std::is_object<T>::value && not std::is_const<T>::value,
-                  "AsyncGenerator<T> requires a cv-unqualified object type");
+    static_assert(std::is_object<T>::value && not std::is_array<T>::value &&
+                      not std::is_const<T>::value && not std::is_volatile<T>::value,
+                  "AsyncGenerator<T> requires a cv-unqualified non-array object type");
 
     using Handle = coroutine_handle<AsyncGeneratorPromise>;
 

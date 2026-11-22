@@ -25,31 +25,45 @@ template <class T> struct ResultStorage {
     // 初始化式置为 false。
     ResultStorage() noexcept {}
 
+  private:
+    // 与 optional 同形：T 删除了移动构造但可复制时退回复制；已有值赋值写回存储时，
+    // 移动可能抛而复制不抛则改用复制，避免目标丢失原值。
+    using MoveSource = typename std::conditional<std::is_move_constructible<T>::value,
+                                                 T&&, T const&>::type;
+
+    using CommitSource = typename std::conditional<
+        not std::is_nothrow_move_constructible<T>::value &&
+            (std::is_nothrow_copy_constructible<T>::value ||
+             not std::is_move_constructible<T>::value),
+        T const&, T&&>::type;
+
+  public:
     // 先委托给默认构造（codex5 扫描，同 codex5#2）：T 的移动构造函数若带默认实参，那个
     // 临时对象在值构造好之后才析构；委托完成后本对象已构造，异常退出时析构函数照常运行。
     ResultStorage(ResultStorage&& other) noexcept(
-        std::is_nothrow_move_constructible<T>::value)
+        std::is_nothrow_constructible<T, MoveSource>::value)
         : ResultStorage() {
         if (other.engaged) {
-            emplace(std::move(other.get()));
+            emplace(static_cast<MoveSource>(other.get()));
             other.reset();
         }
     }
 
     ResultStorage& operator=(ResultStorage&& other) noexcept(
-        std::is_nothrow_move_constructible<T>::value) {
+        std::is_nothrow_constructible<T, MoveSource>::value) {
         if (this == &other) return *this;
         reset();
         if (other.engaged) {
-            emplace(std::move(other.get()));
+            emplace(static_cast<MoveSource>(other.get()));
             other.reset();
         }
         return *this;
     }
 
     // 让 `CO2_AWAIT_SET(storage, awaiter)` 能把 await_resume() 的返回值直接构造进来。
-    // 已有值时先构造替换对象再销毁旧值：value 可能引用本存储里的值（自别名）。T 在这里
-    // 必然能移动构造，emplace(std::move(value)) 本来就要求它。
+    // 已有值时先构造替换对象再销毁旧值：value 可能引用本存储里的值（自别名）。
+    template <class U = T,
+              class = typename std::enable_if<std::is_move_constructible<U>::value>::type>
     ResultStorage& operator=(T&& value) {
         if (not engaged) {
             emplace(std::move(value));
@@ -57,11 +71,11 @@ template <class T> struct ResultStorage {
         }
         T replacement(std::move(value));
         reset();
-        emplace(std::move(replacement));
+        emplace(static_cast<CommitSource>(replacement));
         return *this;
     }
 
-    // 同上，给 await_resume() 返回 T const& 的 awaiter（syncWait 的通用重载会这样用）。
+    // 复制左值，以及显式删除了移动构造函数的 T 的右值。
     template <class U = T,
               class = typename std::enable_if<std::is_copy_constructible<U>::value>::type>
     ResultStorage& operator=(T const& value) {
@@ -71,7 +85,7 @@ template <class T> struct ResultStorage {
         }
         T replacement(value);
         reset();
-        emplace(std::move(replacement));
+        emplace(static_cast<CommitSource>(replacement));
         return *this;
     }
 
@@ -103,13 +117,19 @@ template <class T> struct ResultStorage {
         return *::co2::detail::launderPointer(reinterpret_cast<T const*>(bytes));
     }
 
+    // 以移动（或不可移动时以复制）源引用交出对象，供 CO2_RETURN 等直接构造到目标
+    // 而不产生中间对象。对象仍保持 engaged，由持有者随后 reset() 或析构。
+    MoveSource moveOrCopy() noexcept {
+        assert(engaged);
+        return static_cast<MoveSource>(get());
+    }
+
     // 移动构造抛出时对象保持 engaged，析构仍会清理。圆括号是有意的：泛型 T 上花括号
-    // 可能选中 initializer_list 构造函数。
+    // 可能选中 initializer_list 构造函数。T 删除移动构造但可复制时退回复制（C++17 起
+    // 返回值直接物化，无需移动）。
     T take() {
         assert(engaged);
-        T result(std::move(get()));
-        reset();
-        return result;
+        return takeImpl(std::is_move_constructible<T>{});
     }
 
     void reset() noexcept {
@@ -119,6 +139,18 @@ template <class T> struct ResultStorage {
     }
 
   private:
+    T takeImpl(std::true_type) {
+        T result(std::move(get()));
+        reset();
+        return result;
+    }
+
+    T takeImpl(std::false_type) {
+        T const result(get());
+        reset();
+        return result;
+    }
+
     alignas(T) unsigned char bytes[sizeof(T)];
     bool engaged{};
 };
