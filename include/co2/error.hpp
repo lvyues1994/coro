@@ -102,8 +102,20 @@ struct Error {
     }
 
     Error& operator=(Error other) noexcept {
-        this->~Error();
-        ::new (static_cast<void*>(this)) Error{std::move(other)};
+#if CO2_HAS_EXCEPTIONS
+        if (kind == Kind::exception) captured.~exception_ptr();
+        number = other.number;
+        kind = other.kind;
+        if (kind == Kind::exception) {
+            ::new (static_cast<void*>(&captured))
+                std::exception_ptr{std::move(other.captured)};
+            return *this;
+        }
+#else
+        number = other.number;
+        kind = other.kind;
+#endif
+        category = other.category;
         return *this;
     }
 

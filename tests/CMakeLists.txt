@@ -43,7 +43,10 @@ set(co2_contract_violation_test_sources
     stopped_through_legacy_awaiter_contract_violation_test.cpp
     transfer_to_finished_coroutine_contract_violation_test.cpp
     stopped_result_taken_twice_contract_violation_test.cpp
-    allocation_failure_without_fallback_contract_violation_test.cpp)
+    allocation_failure_without_fallback_contract_violation_test.cpp
+    join_handle_join_while_awaited_contract_violation_test.cpp
+    join_handle_ready_second_awaiter_contract_violation_test.cpp
+    resume_during_ramp_contract_violation_test.cpp)
 
 # 禁用异常的构建。打开之后，全部测试以 -fno-exceptions -fno-rtti 编译。库自己从编译器的
 # 开关判断有没有异常（CO2_HAS_EXCEPTIONS，见 config.hpp），这里不传任何宏给它。
@@ -124,6 +127,15 @@ foreach(co2_test_source IN LISTS co2_test_sources)
     co2_configure_test_target(${co2_test_target})
     add_test(NAME ${co2_test_target} COMMAND ${co2_test_target})
 endforeach()
+
+# 显式实例化（extern template / template struct）与跨翻译单元前置声明 vs 完整定义的
+# 一致性测试：必须由两个独立的翻译单元链接而成。
+add_executable(co2-explicit-instantiation-tests
+               explicit_instantiation_tests.cpp
+               explicit_instantiation_defs.cpp)
+co2_configure_test_target(co2-explicit-instantiation-tests)
+add_test(NAME co2-explicit-instantiation-tests
+         COMMAND co2-explicit-instantiation-tests)
 
 foreach(co2_variant IN LISTS co2_regression_guard_variants)
     string(REPLACE "|" ";" co2_variant "${co2_variant}")

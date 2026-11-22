@@ -28,8 +28,26 @@
 namespace co2 {
 namespace detail {
 
+struct UnstoppableLaunch {};
+
 template <class Inner> struct UnstoppableAwaiter {
+  private:
+    using InnerSource =
+        typename std::conditional<std::is_move_constructible<Inner>::value, Inner&&,
+                                  Inner const&>::type;
+
+  public:
     Inner inner;
+
+    template <class Awaitable>
+    explicit UnstoppableAwaiter(UnstoppableLaunch, Awaitable&& awaitable)
+        : inner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable))) {}
+
+    UnstoppableAwaiter(UnstoppableAwaiter&& other) noexcept(
+        std::is_nothrow_constructible<Inner, InnerSource>::value)
+        : inner(static_cast<InnerSource>(other.inner)) {}
+
+    UnstoppableAwaiter& operator=(UnstoppableAwaiter&&) = delete;
 
     auto await_ready() -> decltype(std::declval<Inner&>().await_ready()) {
         return inner.await_ready();
@@ -55,13 +73,13 @@ template <class Inner> struct UnstoppableAwaiter {
 } // namespace detail
 
 // unstoppable(x) 的返回类型。Awaitable 对右值是值类型（拥有 x），对左值是引用类型。
+// 保持聚合类型：显式构造 Unstoppable<Ready const&>{Ready{}} 时保留聚合临时对象生命周期延长。
 template <class Awaitable> struct Unstoppable {
     Awaitable awaitable;
 
     detail::UnstoppableAwaiter<detail::AwaiterOf<Awaitable>> operator_co_await() && {
-        return detail::UnstoppableAwaiter<detail::AwaiterOf<Awaitable>>{
-            detail::AwaiterOf<Awaitable>(
-                ::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)))};
+        return detail::UnstoppableAwaiter<detail::AwaiterOf<Awaitable>>(
+            detail::UnstoppableLaunch{}, std::forward<Awaitable>(awaitable));
     }
 };
 

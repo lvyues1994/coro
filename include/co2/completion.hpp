@@ -34,8 +34,10 @@ struct Completion {
     }
 
     Completion& operator=(Completion other) noexcept {
-        this->~Completion();
-        ::new (static_cast<void*>(this)) Completion{std::move(other)};
+        if (kind == Kind::error) failure.~Error();
+        kind = other.kind;
+        if (kind == Kind::error)
+            ::new (static_cast<void*>(&failure)) Error{std::move(other.failure)};
         return *this;
     }
 

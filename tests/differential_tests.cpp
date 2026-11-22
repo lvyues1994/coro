@@ -511,6 +511,337 @@ template <class Task, class Make> EventLog runStartThrows(Make make, bool const 
     return log;
 }
 
+// ---------------------------------------------------------------------------
+// 场景 13：协程按值返回，但 get_return_object() 返回 promise 内部成员的左值引用。
+// 按 [dcl.fct.def.coroutine]/7，返回对象在 initial_suspend 之前完成复制，协程体后续修改
+// 该成员不会改变返回值；final_suspend 自销毁帧时也不会在帧释放后解引用成员。
+
+template <class Lib, bool RetainFrame> struct PromiseMemberTicket {
+    int number;
+    struct promise_type;
+};
+
+template <class Lib, bool RetainFrame>
+struct PromiseMemberTicket<Lib, RetainFrame>::promise_type {
+    PromiseMemberTicket ticket{1};
+    PromiseMemberTicket& get_return_object() noexcept { return ticket; }
+    typename Lib::SuspendNever initial_suspend() noexcept { return {}; }
+    typename std::conditional<RetainFrame, typename Lib::SuspendAlways,
+                              typename Lib::SuspendNever>::type
+    final_suspend() noexcept {
+        return {};
+    }
+    void return_value(int const next) noexcept { ticket.number = next; }
+    void unhandled_exception() noexcept {}
+};
+
+std::coroutine_handle<> lastStdRetainedTicketFrame{};
+
+struct TrackedStdTicket {
+    int number;
+    struct promise_type;
+};
+
+struct TrackedStdTicket::promise_type {
+    TrackedStdTicket ticket{1};
+    TrackedStdTicket& get_return_object() noexcept {
+        lastStdRetainedTicketFrame = std::coroutine_handle<promise_type>::from_promise(*this);
+        return ticket;
+    }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
+    void return_value(int const next) noexcept { ticket.number = next; }
+    void unhandled_exception() noexcept {}
+};
+
+auto co2RetainedTicket(co2::coroutine_handle<>& cleanup)
+    CO2_BEG((PromiseMemberTicket<Co2Lib, true>), (cleanup)) {
+    cleanup = _co2_context.handle();
+    CO2_RETURN(9);
+}
+CO2_END
+
+auto co2SelfDestroyingTicket() CO2_BEG((PromiseMemberTicket<Co2Lib, false>), ()) {
+    CO2_RETURN(9);
+}
+CO2_END
+
+TrackedStdTicket stdRetainedTicket() { co_return 9; }
+
+PromiseMemberTicket<StdLib, false> stdSelfDestroyingTicket() { co_return 9; }
+
+EventLog runCo2MemberTicket() {
+    EventLog log;
+    co2::coroutine_handle<> cleanup;
+    auto const retained = co2RetainedTicket(cleanup);
+    log.add("retained " + trace::intToString(retained.number));
+    cleanup.destroy();
+    auto const destroyed = co2SelfDestroyingTicket();
+    log.add("self-destroying " + trace::intToString(destroyed.number));
+    return log;
+}
+
+EventLog runStdMemberTicket() {
+    EventLog log;
+    auto const retained = stdRetainedTicket();
+    log.add("retained " + trace::intToString(retained.number));
+    lastStdRetainedTicketFrame.destroy();
+    auto const destroyed = stdSelfDestroyingTicket();
+    log.add("self-destroying " + trace::intToString(destroyed.number));
+    return log;
+}
+
+// ---------------------------------------------------------------------------
+// 场景 14：协程声明返回引用 Box&，get_return_object() 返回代理（promise 成员左值引用、
+// 纯右值代理、右值引用代理）。代理到 Box& 的转换发生在 initial_suspend 之前。
+
+struct RefBox {
+    int id;
+};
+
+struct RefProxy {
+    RefBox* target;
+    operator RefBox&() const noexcept { return *target; }
+};
+
+RefBox boxOne{1};
+RefBox boxTwo{2};
+co2::coroutine_handle<> lastCo2ProxyRefFrame{};
+std::coroutine_handle<> lastStdProxyRefFrame{};
+
+struct Co2ProxyRefPromise {
+    RefProxy proxy{&boxOne};
+    RefProxy& get_return_object() noexcept {
+        lastCo2ProxyRefFrame = co2::coroutine_handle<Co2ProxyRefPromise>::from_promise(*this);
+        return proxy;
+    }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_always final_suspend() noexcept { return {}; }
+    void return_void() noexcept { proxy.target = &boxTwo; }
+    void unhandled_exception() noexcept {}
+};
+
+struct StdProxyRefPromise {
+    RefProxy proxy{&boxOne};
+    RefProxy& get_return_object() noexcept {
+        lastStdProxyRefFrame = std::coroutine_handle<StdProxyRefPromise>::from_promise(*this);
+        return proxy;
+    }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
+    void return_void() noexcept { proxy.target = &boxTwo; }
+    void unhandled_exception() noexcept {}
+};
+
+struct Co2PrvalueProxyRefTag {};
+struct Co2RvalueProxyRefTag {};
+
+struct Co2PrvalueProxyRefPromise {
+    RefProxy get_return_object() noexcept { return RefProxy{&boxOne}; }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+struct StdPrvalueProxyRefPromise {
+    RefProxy get_return_object() noexcept { return RefProxy{&boxOne}; }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+struct Co2RvalueProxyRefPromise {
+    RefProxy stored{&boxOne};
+    RefProxy&& get_return_object() noexcept { return std::move(stored); }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept { stored.target = &boxTwo; }
+    void unhandled_exception() noexcept {}
+};
+
+struct StdRvalueProxyRefPromise {
+    RefProxy stored{&boxOne};
+    RefProxy&& get_return_object() noexcept { return std::move(stored); }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept { stored.target = &boxTwo; }
+    void unhandled_exception() noexcept {}
+};
+
+// ---------------------------------------------------------------------------
+// 场景 15：异型返回代理 Source → 不可移动的最终返回对象 ImmovableFromSource（转换发生在
+// initial_suspend 之后、零次移动；initial_suspend 抛出时不构造最终对象）。
+
+int heterogenousObservedState = 1;
+int heterogenousConstructed = 0;
+
+template <class Lib, bool ThrowOnInitial> struct HeterogeneousImmovable {
+    int observed;
+
+    struct Source {};
+
+    HeterogeneousImmovable(Source) noexcept : observed{heterogenousObservedState} {
+        ++heterogenousConstructed;
+    }
+    HeterogeneousImmovable(HeterogeneousImmovable const&) = delete;
+    HeterogeneousImmovable(HeterogeneousImmovable&&) = delete;
+
+    struct ThrowingInitial {
+        bool await_ready() const {
+            if (ThrowOnInitial) throw std::runtime_error{"initial"};
+            return true;
+        }
+        void await_suspend(typename Lib::template Handle<>) const noexcept {}
+        void await_resume() const noexcept {}
+    };
+
+    struct promise_type {
+        Source get_return_object() noexcept { return {}; }
+        ThrowingInitial initial_suspend() noexcept { return {}; }
+        typename Lib::SuspendNever final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+struct DualProxy {
+    RefBox* explicitBox;
+    RefBox* implicitBox;
+    explicit operator RefBox const&() & noexcept { return *explicitBox; }
+    operator RefBox const&() const& noexcept { return *implicitBox; }
+};
+
+struct Co2DualProxyPromise {
+    DualProxy proxy{&boxOne, &boxTwo};
+    DualProxy& get_return_object() noexcept { return proxy; }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+struct StdDualProxyPromise {
+    DualProxy proxy{&boxOne, &boxTwo};
+    DualProxy& get_return_object() noexcept { return proxy; }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+} // namespace
+
+namespace co2 {
+template <> struct coroutine_traits<RefBox&> {
+    using promise_type = Co2ProxyRefPromise;
+};
+template <> struct coroutine_traits<RefBox const&> {
+    using promise_type = Co2DualProxyPromise;
+};
+} // namespace co2
+
+template <> struct std::coroutine_traits<RefBox&> {
+    using promise_type = StdProxyRefPromise;
+};
+template <> struct std::coroutine_traits<RefBox const&> {
+    using promise_type = StdDualProxyPromise;
+};
+template <> struct std::coroutine_traits<RefBox&, Co2PrvalueProxyRefTag> {
+    using promise_type = StdPrvalueProxyRefPromise;
+};
+template <> struct std::coroutine_traits<RefBox&, Co2RvalueProxyRefTag> {
+    using promise_type = StdRvalueProxyRefPromise;
+};
+
+namespace {
+
+auto co2ProxyRefCoro() CO2_BEG(RefBox&, ()) { CO2_RETURN(); }
+CO2_END
+
+auto co2DualProxyRefCoro() CO2_BEG(RefBox const&, ()) { CO2_RETURN(); }
+CO2_END
+
+RefBox& stdProxyRefCoro() { co_return; }
+
+RefBox const& stdDualProxyRefCoro() { co_return; }
+
+RefBox& stdPrvalueProxyRefCoro(Co2PrvalueProxyRefTag) { co_return; }
+RefBox& stdRvalueProxyRefCoro(Co2RvalueProxyRefTag) { co_return; }
+
+auto co2HeterogeneousOk()
+    CO2_BEG((HeterogeneousImmovable<Co2Lib, false>), ()) {
+    heterogenousObservedState = 9;
+    CO2_RETURN();
+}
+CO2_END
+
+HeterogeneousImmovable<StdLib, false> stdHeterogeneousOk() {
+    heterogenousObservedState = 9;
+    co_return;
+}
+
+auto co2HeterogeneousThrows()
+    CO2_BEG((HeterogeneousImmovable<Co2Lib, true>), ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+HeterogeneousImmovable<StdLib, true> stdHeterogeneousThrows() { co_return; }
+
+EventLog runCo2ProxyAndHeterogeneous() {
+    EventLog log;
+    RefBox& r1 = co2ProxyRefCoro();
+    log.add("lvalue-proxy " + trace::intToString(r1.id));
+    lastCo2ProxyRefFrame.destroy();
+    RefBox const& dual = co2DualProxyRefCoro();
+    log.add("dual-proxy " + trace::intToString(dual.id));
+
+    heterogenousObservedState = 1;
+    heterogenousConstructed = 0;
+    auto const ok = co2HeterogeneousOk();
+    log.add("hetero-observed " + trace::intToString(ok.observed) + " constructed " +
+            trace::intToString(heterogenousConstructed));
+
+    heterogenousConstructed = 0;
+    try {
+        co2HeterogeneousThrows();
+    } catch (std::runtime_error const&) {
+        log.add("hetero-threw constructed " +
+                trace::intToString(heterogenousConstructed));
+    }
+    return log;
+}
+
+EventLog runStdProxyAndHeterogeneous() {
+    EventLog log;
+    RefBox& r1 = stdProxyRefCoro();
+    log.add("lvalue-proxy " + trace::intToString(r1.id));
+    lastStdProxyRefFrame.destroy();
+    RefBox const& dual = stdDualProxyRefCoro();
+    log.add("dual-proxy " + trace::intToString(dual.id));
+
+    RefBox& r2 = stdPrvalueProxyRefCoro(Co2PrvalueProxyRefTag{});
+    RefBox& r3 = stdRvalueProxyRefCoro(Co2RvalueProxyRefTag{});
+    if (&r2 != &boxOne || &r3 != &boxOne) std::exit(EXIT_FAILURE);
+
+    heterogenousObservedState = 1;
+    heterogenousConstructed = 0;
+    auto const ok = stdHeterogeneousOk();
+    log.add("hetero-observed " + trace::intToString(ok.observed) + " constructed " +
+            trace::intToString(heterogenousConstructed));
+
+    heterogenousConstructed = 0;
+    try {
+        stdHeterogeneousThrows();
+    } catch (std::runtime_error const&) {
+        log.add("hetero-threw constructed " +
+                trace::intToString(heterogenousConstructed));
+    }
+    return log;
+}
+
 } // namespace
 
 int main() {
@@ -552,6 +883,10 @@ int main() {
     compare("co_await lvalue uses the object in place",
             runAwaitsLvalue<Co2Lib, C::VoidTask>(co2AwaitsLvalue),
             runAwaitsLvalue<StdLib, S::VoidTask>(stdAwaitsLvalue));
+    compare("value return initialized from promise member reference before body runs",
+            runCo2MemberTicket(), runStdMemberTicket());
+    compare("proxy reference return and heterogeneous immovable return",
+            runCo2ProxyAndHeterogeneous(), runStdProxyAndHeterogeneous());
 }
 
 // 库自己的 promise 类型不能被协程的参数构造。它们若是聚合类型，C++20 起第一个参数只要能

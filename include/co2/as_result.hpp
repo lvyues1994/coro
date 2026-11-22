@@ -279,6 +279,8 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
 } // namespace detail
 
 // asResult(x) 的返回类型。Awaitable 对右值是值类型（拥有 x），对左值是引用类型。
+// 保持聚合类型：显式构造 AsResult<Ready const&>{Ready{}} 时保留聚合临时对象生命周期延长，
+// 以及 C++20 聚合类模板实参推导、指定成员初始化与 constexpr 性质。
 template <class Awaitable> struct AsResult {
     Awaitable awaitable;
 

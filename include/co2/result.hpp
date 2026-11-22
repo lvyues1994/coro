@@ -50,6 +50,21 @@ template <class E> struct ResultValueArgument<std::initializer_list<E>> {
 template <class T> struct Result {
   private:
     using ValueArgument = typename detail::ResultValueArgument<T>::type;
+    using HasCopyOnlyFallback =
+        std::integral_constant<bool, not std::is_move_constructible<T>::value &&
+                                         std::is_copy_constructible<T>::value>;
+    using ValueByValue =
+        detail::EnableTypeIf<ValueArgument, std::is_move_constructible<T>::value, 0>;
+    using CopyOnlyConstSource =
+        detail::EnableTypeIf<ValueArgument, HasCopyOnlyFallback::value, 1>;
+    using CopySource = detail::CopyFrom<Result, std::is_copy_constructible<T>::value>;
+    using MoveSource = typename std::conditional<std::is_move_constructible<T>::value,
+                                                 T&&, T const&>::type;
+    using CommitSource = typename std::conditional<
+        not std::is_nothrow_move_constructible<T>::value &&
+            (std::is_nothrow_copy_constructible<T>::value ||
+             not std::is_move_constructible<T>::value),
+        T const&, T&&>::type;
 
   public:
     static_assert(std::is_object<T>::value && not std::is_array<T>::value,
@@ -62,18 +77,36 @@ template <class T> struct Result {
 
     using value_type = T;
 
-    // 普通载荷保留非模板的按值构造及其重载优先级。列表视图经下面的构造函数传进来：
-    // 此处的形参用包装类型，避免 Result{error} 优先把错误收进单元素列表。
+    // 可移动载荷保留原有的按值非模板构造及其重载优先级（标量不触发 ODR 使用、支持 volatile
+    // 与 V(V&) / V(volatile V&) 左值构造）。删除了移动构造的 CopyOnly 载荷回退到按 const&
+    // 非模板构造，并保留可变 / volatile 左值的直接构造重载。
     //
-    // 放进值的三个构造函数都先委托给"已停止"，再在函数体里构造值，state 与 placement new
+    // 放进值的构造函数先委托给"已停止"，再在函数体里构造值，state 与 placement new
     // 写在同一个完整表达式里（codex5#5）：T 的移动 / 复制构造函数若带默认实参，那个临时
     // 对象在值构造好之后才析构。它抛出时委托的构造函数已经完成，析构函数照常运行，state
     // 已是 value，值被销毁；不委托时构造函数异常退出，析构函数不运行，值漏了。
-    Result(ValueArgument value) noexcept(std::is_nothrow_move_constructible<T>::value)
+    Result(ValueByValue value) noexcept(
+        std::is_nothrow_constructible<T, CommitSource>::value)
         : Result(Stopped{}) {
-        state = (static_cast<void>(::new (static_cast<void*>(
-                     std::addressof(storage.value))) T(std::move(value))),
-                 State::value);
+        constructFromByValue(value, std::is_move_constructible<T>{});
+    }
+
+    Result(CopyOnlyConstSource const& value) noexcept(
+        std::is_nothrow_copy_constructible<T>::value)
+        : Result(Stopped{}) {
+        constructFromCopyOnly(value, HasCopyOnlyFallback{});
+    }
+
+    template <class V,
+              typename std::enable_if<
+                  not std::is_move_constructible<T>::value &&
+                      std::is_same<typename std::remove_cv<V>::type, T>::value &&
+                      not std::is_const<V>::value &&
+                      std::is_constructible<T, V&>::value,
+                  int>::type = 0>
+    Result(V& value) noexcept(std::is_nothrow_constructible<T, V&>::value)
+        : Result(Stopped{}) {
+        constructValue(value);
     }
 
     // 已有的列表或显式的嵌套列表按 T 接收，参数类型不参与模板推导。
@@ -83,21 +116,21 @@ template <class T> struct Result {
 
     // 空的 {} 仍表示空列表，普通默认构造仍不可用。CopyDisabled 没有可用的构造函数。
     template <class U = T, class = typename detail::ResultValueArgument<U>::List>
-    Result(std::initializer_list<detail::CopyDisabled>) noexcept : Result(T{}) {}
+    Result(std::initializer_list<detail::CopyDisabled>) noexcept
+        : Result(ValueArgument(T{})) {}
 
-    // 保留 Result<initializer_list<int>>{1, 2}。从裸列表推导实际元素类型，
-    // 可隐式转为 Error 的元素留给错误构造函数。需要逐元素转换时可传入已构造的 T，
-    // 其底层数组必须活过结果的使用。
+    // 保留 Result<initializer_list<int>>{1, 2}（供同一完整表达式内即时消费；作为非拥有视图，
+    // 其底层数组必须活过结果的使用，见 [dcl.init.list]/6）。从裸列表推导实际元素类型，
+    // 可隐式转为 Error 的元素留给错误构造函数。
     template <class U = T, class E = typename detail::ResultValueArgument<U>::Element,
               typename std::enable_if<std::is_same<T, std::initializer_list<E>>::value &&
                                           not std::is_convertible<E, Error>::value &&
-                                          not std::is_convertible<E&, Error>::value,
+                                          not std::is_convertible<E&, Error>::value &&
+                                          not std::is_convertible<E const&, Error>::value,
                                       int>::type = 0>
     Result(std::initializer_list<E>&& values) noexcept : Result(ValueArgument(values)) {}
 
-    Result(Error error) noexcept : state{State::error} {
-        ::new (static_cast<void*>(std::addressof(storage.error))) Error{std::move(error)};
-    }
+    Result(Error error) noexcept : state{State::error} { constructError(std::move(error)); }
 
     // 错误码枚举直接构造出"错误"，理由同 Error 的枚举构造函数。
     //
@@ -132,45 +165,32 @@ template <class T> struct Result {
 
     static Result stopped() noexcept { return Result(Stopped{}); }
 
-    // T 不可复制时这不是复制构造函数，Result 也就不可复制（见 CopyFrom）；按值的赋值
-    // 运算符随之只接受右值。
-    Result(detail::CopyFrom<Result, std::is_copy_constructible<T>::value> const& other)
-        : Result(Stopped{}) {
-        if (other.state == State::value)
-            state = (static_cast<void>(::new (static_cast<void*>(
-                         std::addressof(storage.value))) T(other.storage.value)),
-                     State::value);
-        else if (other.state == State::error)
-            state = (static_cast<void>(::new (static_cast<void*>(
-                         std::addressof(storage.error))) Error{other.storage.error}),
-                     State::error);
+    // T 不可复制时这不是复制构造函数，Result 也就不可复制（见 CopyFrom）。按分支派发：
+    // 消费方显式实例化 template struct Result<T>; 时，被替换成占位类型的构造函数体也合法。
+    Result(CopySource const& other) : Result(Stopped{}) {
+        copyConstructFrom(other, std::is_copy_constructible<T>{});
     }
 
-    Result(Result&& other) noexcept(std::is_nothrow_move_constructible<T>::value)
+    Result(Result&& other) noexcept(
+        std::is_nothrow_constructible<T, MoveSource>::value)
         : Result(Stopped{}) {
         if (other.state == State::value)
-            state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
-                         storage.value))) T(std::move(other.storage.value))),
-                     State::value);
+            constructValue(static_cast<MoveSource>(other.storage.value));
         else if (other.state == State::error)
-            state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
-                         storage.error))) Error{std::move(other.storage.error)}),
-                     State::error);
+            constructError(std::move(other.storage.error));
     }
 
-    // 先销毁再构造。T 的移动构造抛出时本对象变为已停止，而不是留下一个半死的值。state
-    // 与 placement new 在同一个完整表达式里置位，理由同构造函数（codex5#5）。
-    Result& operator=(Result other) noexcept(std::is_nothrow_move_constructible<T>::value) {
+    // 按值接收（先构造替换副本 other，天然保持自别名安全），再销毁旧值并按 CommitSource
+    // 放进存储：移动不抛就移动；移动可能抛而复制不抛（或只可复制）就用复制。
+    Result& operator=(Result other) noexcept(
+        std::is_nothrow_constructible<T, MoveSource>::value &&
+        std::is_nothrow_constructible<T, CommitSource>::value) {
         destroy();
         state = State::stopped;
         if (other.state == State::value)
-            state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
-                         storage.value))) T(std::move(other.storage.value))),
-                     State::value);
+            constructValue(static_cast<CommitSource>(other.storage.value));
         else if (other.state == State::error)
-            state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
-                         storage.error))) Error{std::move(other.storage.error)}),
-                     State::error);
+            constructError(std::move(other.storage.error));
         return *this;
     }
 
@@ -219,6 +239,62 @@ template <class T> struct Result {
             storage.value.~T();
         else if (state == State::error)
             storage.error.~Error();
+    }
+
+    template <class Source>
+    void constructFromByValue(Source& value, std::true_type) {
+        constructValue(decodeByValue(value, std::is_same<ValueArgument, T>{}));
+    }
+
+    template <class Source>
+    void constructFromByValue(Source&, std::false_type) noexcept {}
+
+    template <class Source>
+    static CommitSource decodeByValue(Source& value, std::true_type) noexcept {
+        return static_cast<CommitSource>(value);
+    }
+
+    template <class Source>
+    static Source&& decodeByValue(Source& value, std::false_type) noexcept {
+        return std::move(value);
+    }
+
+    template <class Source>
+    void constructFromCopyOnly(Source const& value, std::true_type) {
+        constructValue(value);
+    }
+
+    template <class Source>
+    void constructFromCopyOnly(Source const&, std::false_type) noexcept {}
+
+    template <class Source>
+    void copyConstructFrom(Source const& other, std::true_type) {
+        if (other.state == State::value)
+            constructValue(other.storage.value);
+        else if (other.state == State::error)
+            constructError(other.storage.error);
+    }
+
+    template <class Source>
+    void copyConstructFrom(Source const&, std::false_type) noexcept {}
+
+    template <class Source> void constructValue(Source&& source) {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winit-list-lifetime"
+#endif
+        state = (static_cast<void>(::new (static_cast<void*>(
+                     std::addressof(storage.value))) T(std::forward<Source>(source))),
+                 State::value);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+    }
+
+    template <class Source> void constructError(Source&& source) noexcept {
+        state = (static_cast<void>(::new (static_cast<void*>(std::addressof(
+                     storage.error))) Error{std::forward<Source>(source)}),
+                 State::error);
     }
 
     union Storage {

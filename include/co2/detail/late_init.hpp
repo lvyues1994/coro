@@ -36,6 +36,16 @@ template <class T> struct LateInit {
         return *value;
     }
 
+    // 由工厂返回纯右值直接原地初始化（C++17 起不经移动构造，删除了移动构造的迭代器也能放入）。
+    template <class Factory> T& emplaceFrom(Factory&& factory) {
+        CO2_CONTRACT_CHECK(not engaged);
+        T* value;
+        engaged = (static_cast<void>(value = ::new (static_cast<void*>(bytes))
+                                         T(std::forward<Factory>(factory)())),
+                   true);
+        return *value;
+    }
+
     T& get() noexcept {
         CO2_CONTRACT_CHECK(engaged);
         return *::co2::detail::launderPointer(reinterpret_cast<T*>(bytes));

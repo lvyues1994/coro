@@ -99,23 +99,31 @@ template <class T> struct optional {
              not std::is_move_constructible<T>::value),
         T const&, T&&>::type;
 
-    // 从值赋值时是否先构造替换对象（见 operator=(U&&)）：值的类型就是 T 时总是（别名
-    // 安全，codex4#2）；别的类型只在"由它构造 T 可能抛出、而把替换对象放进存储不会抛"
-    // 时（codex5#3）——这时多一次不抛的移动 / 复制，换来构造抛出时旧值原样保留。
-    template <class U>
+    // 从值赋值时是否先构造替换对象（见 operator=(U&&)），且不依赖来源类型在当前翻译单元是否完整
+    // （std::is_class 对前置声明与完整定义同样为真，保证跨翻译单元同一模板实例选择同一分支）：
+    //   - 值的类型就是 T：总是先构造替换对象（自别名安全，codex4#2）；
+    //   - 别的类型且把替换对象放进存储不会抛（CommitSource noexcept）：当 T(U) 可能抛（codex5#3，
+    //     构造抛出时保留旧值），或 T 为非 final 类且来源是类类型（可能派生自 T 并归 *this 所有，
+    //     包括只见前置声明的派生类）时，先构造替换对象再无异常放入存储；
+    //   - CommitSource 可能抛且来源不是 T：直接先销毁再原地构造，不在 T(U) noexcept 上平白引入
+    //     一次可能抛出的移动导致旧值丢失。
+    template <class U, class RawU = typename std::decay<U>::type>
     using StagesValueOf = std::integral_constant<
-        bool, Relocatable::value &&
-                  (std::is_same<typename std::decay<U>::type, T>::value ||
-                   (not std::is_nothrow_constructible<T, U&&>::value &&
-                    std::is_nothrow_constructible<T, CommitSource>::value))>;
+        bool,
+        Relocatable::value &&
+            (std::is_same<RawU, T>::value ||
+             (std::is_nothrow_constructible<T, CommitSource>::value &&
+              (not std::is_nothrow_constructible<T, U&&>::value ||
+               (std::is_class<T>::value && not std::is_final<T>::value &&
+                std::is_class<RawU>::value))))>;
 
   public:
-    // 下面三个构造函数都先委托给 optional()，再在函数体里构造元素（codex5#2）：元素构造
+    // 下面四个构造函数都先委托给 optional()，再在函数体里构造元素（codex5#2）：元素构造
     // 好之后，同一完整表达式里的临时对象（隐式转换出的实参，或 T 的复制 / 移动构造函数的
     // 默认实参）仍可能析构抛出。委托的构造函数已经完成，本对象就算构造好了，异常退出时
     // 析构函数照常运行、销毁元素；不委托时构造函数异常退出，析构函数不运行，元素漏了。
     optional(CopySource const& other) : optional() {
-        if (other.engaged) construct(other.get());
+        copyConstructFrom(other, std::is_copy_constructible<T>{});
     }
 
     // 与 std 一致：被移动的一方仍然有值（一个被移走的 T）。
@@ -126,11 +134,24 @@ template <class T> struct optional {
     }
 
     template <class U = T,
-              class = typename std::enable_if<
+              typename std::enable_if<
                   std::is_constructible<T, U&&>::value &&
-                  not std::is_same<typename std::decay<U>::type, optional>::value &&
-                  not std::is_same<typename std::decay<U>::type, nullopt_t>::value>::type>
+                      not std::is_same<typename std::decay<U>::type, optional>::value &&
+                      not std::is_same<typename std::decay<U>::type, nullopt_t>::value &&
+                      std::is_convertible<U&&, T>::value,
+                  int>::type = 0>
     optional(U&& value) : optional() {
+        construct(std::forward<U>(value));
+    }
+
+    template <class U = T,
+              typename std::enable_if<
+                  std::is_constructible<T, U&&>::value &&
+                      not std::is_same<typename std::decay<U>::type, optional>::value &&
+                      not std::is_same<typename std::decay<U>::type, nullopt_t>::value &&
+                      not std::is_convertible<U&&, T>::value,
+                  int>::type = 0>
+    explicit optional(U&& value) : optional() {
         construct(std::forward<U>(value));
     }
 
@@ -143,15 +164,7 @@ template <class T> struct optional {
     // other。所以先读 other 的状态，两边都有值时先复制 / 移动出替换对象再销毁旧值
     // （assignOver），之后不再碰 other（codex2#6）。
     optional& operator=(CopySource const& other) {
-        if (this == &other) return *this;
-        if (not other.engaged) {
-            reset();
-        } else if (not engaged) {
-            construct(other.get());
-        } else {
-            assignOver(other.get(), Relocatable{});
-        }
-        return *this;
+        return copyAssignFrom(other, std::is_copy_constructible<T>{});
     }
 
     optional&
@@ -238,6 +251,31 @@ template <class T> struct optional {
     }
 
   private:
+    template <class Source>
+    void copyConstructFrom(Source const& other, std::true_type) {
+        if (other.engaged) construct(other.get());
+    }
+
+    template <class Source>
+    void copyConstructFrom(Source const&, std::false_type) noexcept {}
+
+    template <class Source>
+    optional& copyAssignFrom(Source const& other, std::true_type) {
+        if (this == &other) return *this;
+        if (not other.engaged) {
+            reset();
+        } else if (not engaged) {
+            construct(other.get());
+        } else {
+            assignOver(other.get(), Relocatable{});
+        }
+        return *this;
+    }
+
+    template <class Source>
+    optional& copyAssignFrom(Source const&, std::false_type) noexcept {
+        return *this;
+    }
     // 已有值时的赋值。value 可能就是 *this 里的值或它的一部分（opt = *opt、
     // opt = opt->member），也可能归 *this 的值所有（root = *root->next），先销毁再构造
     // 会读到已经销毁的对象：先在栈上构造替换对象，再销毁旧值、把替换对象放进来。
@@ -264,9 +302,16 @@ template <class T> struct optional {
     // 时 T 已经构造好，optional 必须知道。
     template <class... Args> T& construct(Args&&... args) {
         T* object;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winit-list-lifetime"
+#endif
         engaged = (static_cast<void>(object = ::new (static_cast<void*>(bytes))
                                          T(std::forward<Args>(args)...)),
                    true);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
         return *object;
     }
 
@@ -292,35 +337,43 @@ template <class T> struct optional {
 // ---- 比较：语义与 std::optional 相同，空的 optional 小于任何有值的 ----
 
 template <class T, class U>
-bool operator==(optional<T> const& left, optional<U> const& right) {
+auto operator==(optional<T> const& left, optional<U> const& right)
+    -> decltype(static_cast<bool>(*left == *right)) {
     if (left.has_value() != right.has_value()) return false;
-    return not left.has_value() || *left == *right;
+    return not left.has_value() || static_cast<bool>(*left == *right);
 }
 
 template <class T, class U>
-bool operator!=(optional<T> const& left, optional<U> const& right) {
+auto operator!=(optional<T> const& left, optional<U> const& right)
+    -> decltype(static_cast<bool>(*left != *right)) {
     if (left.has_value() != right.has_value()) return true;
-    return left.has_value() && *left != *right;
+    return left.has_value() && static_cast<bool>(*left != *right);
 }
 
 template <class T, class U>
-bool operator<(optional<T> const& left, optional<U> const& right) {
-    return right.has_value() && (not left.has_value() || *left < *right);
+auto operator<(optional<T> const& left, optional<U> const& right)
+    -> decltype(static_cast<bool>(*left < *right)) {
+    return right.has_value() && (not left.has_value() || static_cast<bool>(*left < *right));
 }
 
 template <class T, class U>
-bool operator>(optional<T> const& left, optional<U> const& right) {
-    return left.has_value() && (not right.has_value() || *left > *right);
+auto operator>(optional<T> const& left, optional<U> const& right)
+    -> decltype(static_cast<bool>(*left > *right)) {
+    return left.has_value() && (not right.has_value() || static_cast<bool>(*left > *right));
 }
 
 template <class T, class U>
-bool operator<=(optional<T> const& left, optional<U> const& right) {
-    return not left.has_value() || (right.has_value() && *left <= *right);
+auto operator<=(optional<T> const& left, optional<U> const& right)
+    -> decltype(static_cast<bool>(*left <= *right)) {
+    return not left.has_value() ||
+           (right.has_value() && static_cast<bool>(*left <= *right));
 }
 
 template <class T, class U>
-bool operator>=(optional<T> const& left, optional<U> const& right) {
-    return not right.has_value() || (left.has_value() && *left >= *right);
+auto operator>=(optional<T> const& left, optional<U> const& right)
+    -> decltype(static_cast<bool>(*left >= *right)) {
+    return not right.has_value() ||
+           (left.has_value() && static_cast<bool>(*left >= *right));
 }
 
 template <class T> bool operator==(optional<T> const& value, nullopt_t) noexcept {
@@ -361,52 +414,64 @@ template <class T> bool operator>=(nullopt_t, optional<T> const& value) noexcept
 }
 
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator==(optional<T> const& left, U const& right) {
-    return left.has_value() && *left == right;
+auto operator==(optional<T> const& left, U const& right)
+    -> decltype(static_cast<bool>(*left == right)) {
+    return left.has_value() && static_cast<bool>(*left == right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator==(U const& left, optional<T> const& right) {
-    return right.has_value() && left == *right;
+auto operator==(U const& left, optional<T> const& right)
+    -> decltype(static_cast<bool>(left == *right)) {
+    return right.has_value() && static_cast<bool>(left == *right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator!=(optional<T> const& left, U const& right) {
-    return not left.has_value() || *left != right;
+auto operator!=(optional<T> const& left, U const& right)
+    -> decltype(static_cast<bool>(*left != right)) {
+    return not left.has_value() || static_cast<bool>(*left != right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator!=(U const& left, optional<T> const& right) {
-    return not right.has_value() || left != *right;
+auto operator!=(U const& left, optional<T> const& right)
+    -> decltype(static_cast<bool>(left != *right)) {
+    return not right.has_value() || static_cast<bool>(left != *right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator<(optional<T> const& left, U const& right) {
-    return not left.has_value() || *left < right;
+auto operator<(optional<T> const& left, U const& right)
+    -> decltype(static_cast<bool>(*left < right)) {
+    return not left.has_value() || static_cast<bool>(*left < right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator<(U const& left, optional<T> const& right) {
-    return right.has_value() && left < *right;
+auto operator<(U const& left, optional<T> const& right)
+    -> decltype(static_cast<bool>(left < *right)) {
+    return right.has_value() && static_cast<bool>(left < *right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator>(optional<T> const& left, U const& right) {
-    return left.has_value() && *left > right;
+auto operator>(optional<T> const& left, U const& right)
+    -> decltype(static_cast<bool>(*left > right)) {
+    return left.has_value() && static_cast<bool>(*left > right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator>(U const& left, optional<T> const& right) {
-    return not right.has_value() || left > *right;
+auto operator>(U const& left, optional<T> const& right)
+    -> decltype(static_cast<bool>(left > *right)) {
+    return not right.has_value() || static_cast<bool>(left > *right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator<=(optional<T> const& left, U const& right) {
-    return not left.has_value() || *left <= right;
+auto operator<=(optional<T> const& left, U const& right)
+    -> decltype(static_cast<bool>(*left <= right)) {
+    return not left.has_value() || static_cast<bool>(*left <= right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator<=(U const& left, optional<T> const& right) {
-    return right.has_value() && left <= *right;
+auto operator<=(U const& left, optional<T> const& right)
+    -> decltype(static_cast<bool>(left <= *right)) {
+    return right.has_value() && static_cast<bool>(left <= *right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator>=(optional<T> const& left, U const& right) {
-    return left.has_value() && *left >= right;
+auto operator>=(optional<T> const& left, U const& right)
+    -> decltype(static_cast<bool>(*left >= right)) {
+    return left.has_value() && static_cast<bool>(*left >= right);
 }
 template <class T, class U, detail::ComparableValue<U> = 0>
-bool operator>=(U const& left, optional<T> const& right) {
-    return not right.has_value() || left >= *right;
+auto operator>=(U const& left, optional<T> const& right)
+    -> decltype(static_cast<bool>(left >= *right)) {
+    return not right.has_value() || static_cast<bool>(left >= *right);
 }
 
 } // namespace co2

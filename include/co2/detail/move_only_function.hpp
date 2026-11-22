@@ -51,6 +51,7 @@ template <class R, class... Args> struct MoveOnlyFunction<R(Args...)> {
     template <class F, class Decayed = typename std::decay<F>::type,
               class = typename std::enable_if<
                   not std::is_same<Decayed, MoveOnlyFunction>::value &&
+                  std::is_constructible<Decayed, F&&>::value &&
                   IsCallableAs<R, Decayed, Args...>::value>::type>
     //
     // 先委托给默认构造，ops 由 construct 在 placement new 所在的同一个完整表达式里写入

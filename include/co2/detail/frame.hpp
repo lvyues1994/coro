@@ -65,7 +65,8 @@ struct AwaitStorageSize
 template <class Promise> struct HasReturnStopped {
     template <class P>
     static auto probe(int)
-        -> decltype(std::declval<P&>().return_stopped(), std::true_type{});
+        -> decltype(static_cast<void>(std::declval<P&>().return_stopped()),
+                    std::true_type{});
     template <class> static std::false_type probe(long);
     using type = decltype(probe<Promise>(0));
 };
@@ -73,7 +74,8 @@ template <class Promise> struct HasReturnStopped {
 template <class Promise> struct HasReturnError {
     template <class P>
     static auto probe(int)
-        -> decltype(std::declval<P&>().return_error(std::declval<Error>()),
+        -> decltype(static_cast<void>(
+                        std::declval<P&>().return_error(std::declval<Error>())),
                     std::true_type{});
     template <class> static std::false_type probe(long);
     using type = decltype(probe<Promise>(0));
@@ -398,13 +400,74 @@ struct ParamsSlot {
     bool built;
 };
 
+struct CaptureInPlace {};
+
+// 协程参数在帧里的单成员包装（[dcl.fct.def.coroutine]/13）：用两元列表 {CaptureInPlace{}, arg}
+// 原地调用构造函数（C++14 -fno-elide-constructors 下也不产生中间对象），内部以圆括号直接初始化
+// T，保留 explicit 移动构造，也不改变参数成员的名字与函数式宏护栏。
+// 非平凡析构的值参数在 placement new 的同一完整表达式里交给守卫（codex5#6）：T 的移动 /
+// 复制构造函数若带默认实参，该临时对象在 T 构造好之后析构抛出时，由守卫销毁这个已构造的 T。
+template <class T, bool = std::is_trivially_destructible<T>::value>
+struct CapturedParam {
+    using NonConst = typename std::remove_cv<T>::type;
+    union {
+        T value;
+    };
+
+    template <class Arg>
+    CapturedParam(CaptureInPlace, Arg&& arg) noexcept(
+        std::is_nothrow_constructible<T, Arg&&>::value) {
+        struct DestroyOnFailure {
+            T* built;
+            ~DestroyOnFailure() {
+                if (built != nullptr) built->~NonConst();
+            }
+        } guard{nullptr};
+        void* const slot = const_cast<void*>(
+            static_cast<void const volatile*>(std::addressof(value)));
+        guard.built = ::new (slot) T(std::forward<Arg>(arg));
+        guard.built = nullptr;
+    }
+
+    CapturedParam(CapturedParam const&) = delete;
+    CapturedParam& operator=(CapturedParam const&) = delete;
+
+    ~CapturedParam() { value.~NonConst(); }
+};
+
+template <class T> struct CapturedParam<T, true> {
+    T value;
+
+    template <class Arg>
+    CapturedParam(CaptureInPlace, Arg&& arg) noexcept(
+        std::is_nothrow_constructible<T, Arg&&>::value)
+        : value(std::forward<Arg>(arg)) {}
+
+    CapturedParam(CapturedParam const&) = delete;
+    CapturedParam& operator=(CapturedParam const&) = delete;
+};
+
+template <class T> struct CapturedParam<T&, true> {
+    T& value;
+    CapturedParam(CaptureInPlace, T& arg) noexcept : value{arg} {}
+    CapturedParam(CapturedParam const&) = delete;
+    CapturedParam& operator=(CapturedParam const&) = delete;
+};
+
+template <class T> struct CapturedParam<T&&, true> {
+    T&& value;
+    CapturedParam(CaptureInPlace, T&& arg) noexcept : value{std::move(arg)} {}
+    CapturedParam(CapturedParam const&) = delete;
+    CapturedParam& operator=(CapturedParam const&) = delete;
+};
+
 // ---- 分配：promise 的 operator new / operator delete /
 // get_return_object_on_allocation_failure ----
 
 template <class Promise> struct HasPromiseOperatorNew {
     template <class P>
     static auto probe(int)
-        -> decltype(P::operator new (std::size_t{}), std::true_type{});
+        -> decltype(static_cast<void>(P::operator new(std::size_t{})), std::true_type{});
     template <class> static std::false_type probe(long);
     static constexpr bool value = decltype(probe<Promise>(0))::value;
 };
@@ -435,7 +498,8 @@ void promiseDeallocate(void* const pointer, std::size_t, Rank<0>) noexcept {
 template <class Promise> struct HasAllocationFailureObject {
     template <class P>
     static auto probe(int)
-        -> decltype(P::get_return_object_on_allocation_failure(), std::true_type{});
+        -> decltype(static_cast<void>(P::get_return_object_on_allocation_failure()),
+                    std::true_type{});
     template <class> static std::false_type probe(long);
     static constexpr bool value = decltype(probe<Promise>(0))::value;
 };
@@ -608,9 +672,11 @@ struct CoroutineFrame
         if (storage == nullptr) return nullptr;
 
         // 默认初始化：只构造 AwaitSlot，字节数组保持未初始化。
+        // ramp 期间协程处于运行态（尚未挂起）：get_return_object / initial_suspend /
+        // await_ready 里若误调 resume() 或 destroy()，由契约检查当场拦截。
         auto* const frame = ::new (static_cast<void*>(storage)) CoroutineFrame;
         frame->storeAllocator(allocator);
-        frame->core.prefix.header = FrameHeader{&destroy, &step, FrameState::suspended};
+        frame->core.prefix.header = FrameHeader{&destroy, &step, FrameState::running};
         frame->core.suspendPoint = SuspendPoint{};
         frame->core.bodyAlive = false;
 
@@ -726,20 +792,12 @@ using DefaultFrameAllocator = std::allocator<unsigned char>;
 // 分配帧 → 构造 promise → get_return_object → co_await initial_suspend。不挂起的
 // 协程在这里直接运行；初始挂起点之前的异常销毁帧并抛给调用方。
 
-// 帧已分配：get_return_object → co_await initial_suspend。
-template <class Return, class Promise, class Params, class Body, class Allocator>
-Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise& promise) {
+// 驱动 initial_suspend：不挂起则直接进入 case 0，挂起则执行对称转移或返回调用方。
+template <class Promise, class Params, class Body, class Allocator>
+void driveInitialSuspend(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                         Promise& promise, FrameHeader*& guardHeader) {
     using Core = FrameCore<Promise, Params, Body>;
     auto& core = frame.core;
-
-    struct DestroyOnException {
-        FrameHeader* header;
-        ~DestroyOnException() {
-            if (header != nullptr) header->destroy(header);
-        }
-    } guard{&core.prefix.header};
-
-    auto returned = promise.get_return_object();
     // 与 awaitFinalSuspend 相同，构造 awaiter 与第一次 await_ready() 在同一个完整表达式
     // 里，initial_suspend() 返回的临时对象活到问完就绪（codex4#5）。
     using InitialAwaiter = typename Core::InitialAwaiter;
@@ -747,20 +805,79 @@ Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise&
     if ((initial = std::addressof(core.slot.template emplace<InitialAwaiter>(
              ::co2::detail::getAwaiter(promise.initial_suspend()))))
             ->await_ready()) {
-        guard.header = nullptr;
+        guardHeader = nullptr;
+        core.markSuspended();
         core.handle()
             .resume(); // 不挂起：直接进入 case 0（await_resume 之后是用户代码）
-        return Return(std::move(returned));
+        return;
     }
+    core.markSuspended();
     auto const outcome = ::co2::detail::suspendWith(*initial, core.handle());
-    guard.header = nullptr;
+    guardHeader = nullptr;
     if (not outcome.suspended) {
         core.handle().resume();
     } else if (outcome.next != nullptr) {
         // 初始挂起点上的对称转移：驱动目标，本协程保持挂起。
         coroutine_handle<>::from_address(outcome.next).resume();
     }
-    return Return(std::move(returned));
+}
+
+// 按协程声明的返回类型 Return 区分引用与值：
+//   - 引用返回类型：在 initial_suspend 之前以隐式引用初始化绑定 get_return_object() 的结果
+//     （不误选代理上的 explicit 转换，且支持代理引用、纯右值代理与右值引用代理，不在协程体运行后
+//     或自销毁帧释放后再访问代理）；
+//   - 对象返回类型：以 std::decay 保存 get_return_object() 的返回值（支持数组引用与函数引用衰变；
+//     同型成员引用在 initial_suspend 前完成复制，异型代理在末尾直接构造 Return），返回时依次尝试
+//     Decayed&&、Decayed&、Decayed const& 构造 Return。
+template <class Return, class Promise, class Params, class Body, class Allocator>
+Return runRampNonVoid(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                      Promise& promise, FrameHeader*& guardHeader, std::true_type) {
+    Return bound = promise.get_return_object();
+    auto* const returned = std::addressof(bound);
+    ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
+    return static_cast<Return>(*returned);
+}
+
+template <class Return, class Promise, class Params, class Body, class Allocator>
+Return runRampNonVoid(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                      Promise& promise, FrameHeader*& guardHeader, std::false_type) {
+    using RawReturn = decltype(promise.get_return_object());
+    using Decayed = typename std::decay<RawReturn>::type;
+    Decayed returned(promise.get_return_object());
+    ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
+    using Source = typename std::conditional<
+        std::is_constructible<Return, Decayed&&>::value, Decayed&&,
+        typename std::conditional<std::is_constructible<Return, Decayed&>::value,
+                                  Decayed&, Decayed const&>::type>::type;
+    return Return(static_cast<Source>(returned));
+}
+
+template <class Return, class Promise, class Params, class Body, class Allocator>
+void runRampDispatch(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                     Promise& promise, FrameHeader*& guardHeader, std::true_type) {
+    promise.get_return_object();
+    ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
+}
+
+template <class Return, class Promise, class Params, class Body, class Allocator>
+Return runRampDispatch(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                       Promise& promise, FrameHeader*& guardHeader, std::false_type) {
+    return ::co2::detail::runRampNonVoid<Return>(frame, promise, guardHeader,
+                                                 std::is_reference<Return>{});
+}
+
+// 帧已分配：get_return_object → co_await initial_suspend。
+template <class Return, class Promise, class Params, class Body, class Allocator>
+Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise& promise) {
+    struct DestroyOnException {
+        FrameHeader* header;
+        ~DestroyOnException() {
+            if (header != nullptr) header->destroy(header);
+        }
+    } guard{&frame.core.prefix.header};
+
+    return ::co2::detail::runRampDispatch<Return>(frame, promise, guard.header,
+                                                  std::is_void<Return>{});
 }
 
 // Frame::create 返回空：分配来源以返回空报告了失败——promise 的 operator new，或者

@@ -84,8 +84,14 @@ template <class T> struct AsyncGeneratorPromise {
 
     FinalAwaiter final_suspend() noexcept { return {}; }
 
+    template <class U = T,
+              class = typename std::enable_if<
+                  std::is_move_constructible<U>::value ||
+                  std::is_copy_constructible<U>::value>::type>
     YieldAwaiter yield_value(T&& value) {
-        stored.emplace(std::move(value));
+        using Source = typename std::conditional<std::is_move_constructible<U>::value,
+                                                 U&&, U const&>::type;
+        stored.emplace(static_cast<Source>(value));
         return {};
     }
 
@@ -110,7 +116,10 @@ template <class T> struct AsyncGeneratorPromise {
 
     // 生产者等待的操作出错 / 已停止（或者它自己 with_error / just_error）：流到此为止。
     void return_error(Error error) noexcept { fail(std::move(error)); }
-    void return_stopped() noexcept { ending = Ending::stopped; }
+    void return_stopped() noexcept {
+        stored.reset();
+        ending = Ending::stopped;
+    }
 
     // 生产者是怎么结束的，由正在等待的那次 next() 取走，只交付一次：之后流只是"结束了"。
     Completion takeEnding() noexcept {
@@ -162,6 +171,7 @@ template <class T> struct AsyncGeneratorPromise {
 
   private:
     void fail(Error error) noexcept {
+        stored.reset();
         failure.construct(std::move(error));
         ending = Ending::error;
     }

@@ -307,10 +307,10 @@ template <class T> struct CallbackAwaitable {
 
 namespace detail {
 
-template <class T, class F>
+template <class T, class F, class Decayed = typename std::decay<F>::type>
 auto acceptsStopToken(int)
-    -> decltype(std::declval<F&>()(std::declval<Continuation<T>>(),
-                                   std::declval<stop_token>()),
+    -> decltype(static_cast<void>(std::declval<Decayed&>()(
+                    std::declval<Continuation<T>>(), std::declval<stop_token>())),
                 std::true_type{});
 
 template <class, class> std::false_type acceptsStopToken(long);
@@ -322,6 +322,13 @@ typename CallbackAwaitable<T>::Initiate wrapInitiate(F&& initiate, std::true_typ
 
 template <class T, class F> struct IgnoreStopToken {
     typename std::decay<F>::type initiate;
+
+    template <class Source,
+              class = typename std::enable_if<not std::is_same<
+                  typename std::decay<Source>::type, IgnoreStopToken>::value>::type>
+    explicit IgnoreStopToken(Source&& initiate_)
+        : initiate(std::forward<Source>(initiate_)) {}
+
     void operator()(Continuation<T> continuation, stop_token) {
         initiate(std::move(continuation));
     }
@@ -330,7 +337,7 @@ template <class T, class F> struct IgnoreStopToken {
 template <class T, class F>
 typename CallbackAwaitable<T>::Initiate wrapInitiate(F&& initiate, std::false_type) {
     return typename CallbackAwaitable<T>::Initiate{
-        IgnoreStopToken<T, F>{std::forward<F>(initiate)}};
+        IgnoreStopToken<T, F>(std::forward<F>(initiate))};
 }
 
 } // namespace detail

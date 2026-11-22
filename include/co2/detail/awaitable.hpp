@@ -31,19 +31,21 @@ auto toAwaiter(Awaitable&& awaitable, Rank<4>)
     return std::forward<Awaitable>(awaitable).operator_co_await();
 }
 
+#if defined(__cpp_impl_coroutine)
 template <class Awaitable>
 auto toAwaiter(Awaitable&& awaitable, Rank<3>)
+    -> decltype(std::forward<Awaitable>(awaitable).operator co_await()) {
+    return std::forward<Awaitable>(awaitable).operator co_await();
+}
+#endif
+
+template <class Awaitable>
+auto toAwaiter(Awaitable&& awaitable, Rank<2>)
     -> decltype(operator_co_await(std::forward<Awaitable>(awaitable))) {
     return operator_co_await(std::forward<Awaitable>(awaitable));
 }
 
 #if defined(__cpp_impl_coroutine)
-template <class Awaitable>
-auto toAwaiter(Awaitable&& awaitable, Rank<2>)
-    -> decltype(std::forward<Awaitable>(awaitable).operator co_await()) {
-    return std::forward<Awaitable>(awaitable).operator co_await();
-}
-
 template <class Awaitable>
 auto toAwaiter(Awaitable&& awaitable, Rank<1>)
     -> decltype(operator co_await(std::forward<Awaitable>(awaitable))) {
@@ -112,7 +114,8 @@ template <class Awaiter> struct AwaiterRef {
 template <class Awaiter> struct HasAwaitCompletion {
     template <class A>
     static auto probe(int)
-        -> decltype(std::declval<A&>().await_completion(), std::true_type{});
+        -> decltype(static_cast<void>(std::declval<A&>().await_completion()),
+                    std::true_type{});
     template <class> static std::false_type probe(long);
     using type = decltype(probe<Awaiter>(0));
 };

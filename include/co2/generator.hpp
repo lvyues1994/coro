@@ -10,6 +10,7 @@
 #include "co2/contract.hpp"
 #include "co2/coroutine.hpp"
 #include "co2/detail/exception_pointer_slot.hpp"
+#include "co2/detail/late_init.hpp"
 #include "co2/detail/result_storage.hpp"
 
 // co2：与 std::generator<Ref, V> 同形的同步生成器。
@@ -37,6 +38,80 @@ struct default_sentinel_t {};
 namespace detail {
 
 template <class Range> struct ElementsOf { Range range; };
+
+// 成对选择范围协议：内置数组 → 成对且形成合法（可解引用、可递增、可判不等）迭代器/哨兵的
+// 成员 begin/end → 成对的 ADL 非成员 begin/end。按协议枚举分派到独立的类模板特化，避免在
+// 数组或成对成员已经可用时仍然实例化命名空间里带 auto 返回类型推导的泛型自由 begin/end。
+namespace range_access {
+void begin() = delete;
+void end() = delete;
+
+template <class Iter, class Sentinel>
+using ValidIteratorAndSentinel = decltype(
+    static_cast<void>(*std::declval<Iter&>()),
+    static_cast<void>(++std::declval<Iter&>()),
+    static_cast<void>(static_cast<bool>(std::declval<Iter&>() != std::declval<Sentinel&>())));
+
+template <class R, class = void> struct HasValidMemberRange : std::false_type {};
+template <class R>
+struct HasValidMemberRange<
+    R, ValidIteratorAndSentinel<
+           typename std::decay<decltype(std::declval<R&>().begin())>::type,
+           typename std::decay<decltype(std::declval<R&>().end())>::type>>
+    : std::true_type {};
+
+enum class RangeProtocol { array, member, adl };
+
+template <class R>
+using SelectRangeProtocol = std::integral_constant<
+    RangeProtocol,
+    std::is_array<typename std::remove_reference<R>::type>::value
+        ? RangeProtocol::array
+        : (HasValidMemberRange<R>::value ? RangeProtocol::member : RangeProtocol::adl)>;
+
+template <RangeProtocol> struct RangeDispatch;
+
+template <> struct RangeDispatch<RangeProtocol::array> {
+    template <class T, std::size_t N>
+    static constexpr T* beginOf(T (&array)[N]) noexcept {
+        return array;
+    }
+    template <class T, std::size_t N>
+    static constexpr T* endOf(T (&array)[N]) noexcept {
+        return array + N;
+    }
+};
+
+template <> struct RangeDispatch<RangeProtocol::member> {
+    template <class R> static auto beginOf(R& range) -> decltype(range.begin()) {
+        return range.begin();
+    }
+    template <class R> static auto endOf(R& range) -> decltype(range.end()) {
+        return range.end();
+    }
+};
+
+template <> struct RangeDispatch<RangeProtocol::adl> {
+    template <class R> static auto beginOf(R& range) -> decltype(begin(range)) {
+        return begin(range);
+    }
+    template <class R> static auto endOf(R& range) -> decltype(end(range)) {
+        return end(range);
+    }
+};
+
+template <class R>
+auto rangeBegin(R& range) -> decltype(
+    RangeDispatch<SelectRangeProtocol<R>::value>::beginOf(range)) {
+    return RangeDispatch<SelectRangeProtocol<R>::value>::beginOf(range);
+}
+
+template <class R>
+auto rangeEnd(R& range) -> decltype(
+    RangeDispatch<SelectRangeProtocol<R>::value>::endOf(range)) {
+    return RangeDispatch<SelectRangeProtocol<R>::value>::endOf(range);
+}
+} // namespace range_access
 
 template <class Ref, class V> struct GeneratorTraits {
     static_assert(std::is_void<V>::value ||
@@ -128,10 +203,14 @@ template <class Ref, class V> struct GeneratorPromise {
 
     template <class U = yielded,
               class = typename std::enable_if<
-                  not std::is_lvalue_reference<U>::value ||
-                  std::is_const<typename std::remove_reference<U>::type>::value>::type>
+                  (not std::is_lvalue_reference<U>::value ||
+                   std::is_const<typename std::remove_reference<U>::type>::value) &&
+                  (std::is_move_constructible<Stored>::value ||
+                   std::is_copy_constructible<Stored>::value)>::type>
     StoredYieldAwaiter yield_value(Stored&& value) {
-        return store(std::move(value));
+        using Source = typename std::conditional<std::is_move_constructible<Stored>::value,
+                                                 Stored&&, Stored const&>::type;
+        return store(static_cast<Source>(value));
     }
 
     template <class U = yielded,
@@ -417,12 +496,21 @@ Generator<Ref, V> GeneratorPromise<Ref, V>::get_return_object() noexcept {
 }
 
 // elements_of(range)：把任意范围包成同型生成器。左值范围按引用捕获。
+// 按内置数组 → 成员 → ADL 的顺序查找 begin / end，并用 LateInit::emplaceFrom 原地保存起止
+// 迭代器，不要求迭代器可默认构造或可赋值，也不在 C++17 起要求迭代器可移动构造。
 template <class Ref, class V, class Range>
 auto rangeGenerator(Range range)
-    CO2_BEG((Generator<Ref, V>), (range), decltype(std::begin(range)) first{};
-            decltype(std::end(range)) last{};) {
-    for (first = std::begin(range), last = std::end(range); first != last; ++first) {
-        CO2_YIELD(*first);
+    CO2_BEG((Generator<Ref, V>), (range),
+            ::co2::detail::LateInit<typename std::decay<
+                decltype(::co2::detail::range_access::rangeBegin(range))>::type>
+                first;
+            ::co2::detail::LateInit<typename std::decay<
+                decltype(::co2::detail::range_access::rangeEnd(range))>::type>
+                last;) {
+    first.emplaceFrom([&] { return ::co2::detail::range_access::rangeBegin(range); });
+    last.emplaceFrom([&] { return ::co2::detail::range_access::rangeEnd(range); });
+    for (; first.get() != last.get(); ++first.get()) {
+        CO2_YIELD(*first.get());
     }
 }
 CO2_END

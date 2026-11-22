@@ -29,14 +29,15 @@
 #define CO2_DETAIL_CAPTURE_TYPE(name)                                                  \
     using CO2_DETAIL_PP_CAT(_co2_capture_type_, name) = decltype(name);
 #define CO2_DETAIL_CAPTURE_MEMBER(name)                                                \
-    CO2_DETAIL_PP_CAT(_co2_capture_type_, name) name;
-#define CO2_DETAIL_CAPTURE_FORWARD(name) ::std::forward<decltype(name)>(name),
-#define CO2_DETAIL_CAPTURE_LVALUE(name) this->name,
+    ::co2::detail::CapturedParam<CO2_DETAIL_PP_CAT(_co2_capture_type_, name)> name;
+#define CO2_DETAIL_CAPTURE_FORWARD(name)                                               \
+    {::co2::detail::CaptureInPlace{}, ::std::forward<decltype(name)>(name)},
+#define CO2_DETAIL_CAPTURE_LVALUE(name) this->name.value,
 // Body 通过引用访问帧里的参数副本；引用类型的参数按引用折叠仍是同一个引用。
 #define CO2_DETAIL_CAPTURE_REF(name) CO2_DETAIL_PP_CAT(_co2_capture_type_, name) & name;
 // 引用与下面的 self 指针都用花括号绑定，避免把成员名展开成同名函数式宏。
 #define CO2_DETAIL_CAPTURE_BIND(name)                                                  \
-    , name{_co2_params.name}
+    , name{_co2_params.name.value}
 
 // 成员函数协程（CO2_BEG_MEMBER，object_parameter 为 1）多出的几处：隐式对象参数是第一个
 // 协程参数（[dcl.fct.def.coroutine]/4）。this 作为指针 `self` 存进参数副本，排在最前；
@@ -330,7 +331,8 @@
     do {                                                                               \
         _co2_context.returnTarget(                                                     \
             ::std::integral_constant<bool,                                             \
-                sizeof(u8"" CO2_DETAIL_RETURN_TOKENS(__VA_ARGS__)) == 1>{},            \
+                sizeof(U"" CO2_DETAIL_RETURN_TOKENS(__VA_ARGS__)) ==                   \
+                    sizeof(char32_t)>{},                                               \
             [](auto& _co2_promise) { _co2_promise.return_void(); })                    \
             .return_value(__VA_ARGS__);                                                \
         goto _co2_final_suspend;                                                       \

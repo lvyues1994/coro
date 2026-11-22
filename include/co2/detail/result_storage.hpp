@@ -31,6 +31,10 @@ template <class T> struct ResultStorage {
     using MoveSource = typename std::conditional<std::is_move_constructible<T>::value,
                                                  T&&, T const&>::type;
 
+    using Relocatable =
+        std::integral_constant<bool, std::is_move_constructible<T>::value ||
+                                         std::is_copy_constructible<T>::value>;
+
     using CommitSource = typename std::conditional<
         not std::is_nothrow_move_constructible<T>::value &&
             (std::is_nothrow_copy_constructible<T>::value ||
@@ -52,10 +56,13 @@ template <class T> struct ResultStorage {
     ResultStorage& operator=(ResultStorage&& other) noexcept(
         std::is_nothrow_constructible<T, MoveSource>::value) {
         if (this == &other) return *this;
-        reset();
-        if (other.engaged) {
+        if (not other.engaged) {
+            reset();
+        } else if (not engaged) {
             emplace(static_cast<MoveSource>(other.get()));
             other.reset();
+        } else {
+            moveAssignOver(other, Relocatable{});
         }
         return *this;
     }
@@ -101,9 +108,16 @@ template <class T> struct ResultStorage {
         assert(not engaged);
         // engaged 与构造在同一个完整表达式里置位，见 optional 的 construct。
         T* result;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winit-list-lifetime"
+#endif
         engaged = (static_cast<void>(result = ::new (static_cast<void*>(bytes))
                                          T(std::forward<Args>(args)...)),
                    true);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
         return *result;
     }
 
@@ -139,6 +153,22 @@ template <class T> struct ResultStorage {
     }
 
   private:
+    // 两边都有值时先搬出替换对象再销毁旧值：other 可能归 *this 的值所有（如树节点）。
+    // 代价同 optional::operator=：独立存储赋值多一次 CommitSource 转移；移动可能抛且无
+    // noexcept 复制时，第二次移动抛出则两边均为空（基本保证）。
+    void moveAssignOver(ResultStorage& other, std::true_type) {
+        T replacement(static_cast<MoveSource>(other.get()));
+        other.reset();
+        reset();
+        emplace(static_cast<CommitSource>(replacement));
+    }
+
+    void moveAssignOver(ResultStorage& other, std::false_type) {
+        reset();
+        emplace(static_cast<MoveSource>(other.get()));
+        other.reset();
+    }
+
     T takeImpl(std::true_type) {
         T result(std::move(get()));
         reset();

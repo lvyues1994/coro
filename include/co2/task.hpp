@@ -106,18 +106,31 @@ template <class T> struct TaskPromise {
     FinalAwaiter final_suspend() noexcept { return {}; }
 
     // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。
-    // Value 默认为 T：CO2_RETURN({a, b}) 的花括号初始化列表推导不出 Value，有了默认值
-    // 才能匹配（std 的 return_value 是非模板的 T&& / T const&，同样接受它）。
-    template <class Value = T, class U = T,
-              class = typename std::enable_if<not std::is_void<U>::value>::type>
-    //
     // state 与构造在同一个完整表达式里置位（codex4 扫描）：U 的构造函数经隐式转换取实参
     // 时，转换出的临时对象的析构若抛出，值已经构造好，fail() 要看到 state 为 value 才会
-    // 先销毁它。
+    // 先销毁它。只在 Value&& 自身无法构造 U（典型是删除了普通移动构造的同型非 volatile
+    // 右值）时才退回按 U const& 复制，保留 C(C&)、C(volatile C&)、C(C const&&) 与
+    // C(volatile C&&) 的原重载选择。
+    template <class Value = T, class U = T,
+              class = typename std::enable_if<not std::is_void<U>::value>::type>
     void return_value(Value&& value) {
+        using RawValue = typename std::remove_reference<Value>::type;
+        using Forwarded = typename std::conditional<
+            not std::is_constructible<U, Value&&>::value &&
+                std::is_same<typename std::remove_cv<RawValue>::type, U>::value &&
+                not std::is_volatile<RawValue>::value &&
+                std::is_constructible<U, U const&>::value,
+            U const&, Value&&>::type;
         void* const at = std::addressof(storage.value);
-        state = (static_cast<void>(::new (at) U(std::forward<Value>(value))),
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winit-list-lifetime"
+#endif
+        state = (static_cast<void>(::new (at) U(static_cast<Forwarded>(value))),
                  TaskState::value);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     }
 
     template <class U = T,
@@ -201,6 +214,16 @@ template <class T> struct TaskPromise {
         receiver.emplace(static_cast<Source>(storage.value));
         storage.value.~U();
         state = TaskState::empty;
+    }
+
+    template <class U = T> Result<U> takeValueIntoResult() {
+        if (state != TaskState::value) failToGiveValue();
+        using Source = typename std::conditional<std::is_move_constructible<U>::value,
+                                                 U&&, U const&>::type;
+        Result<U> result(static_cast<Source>(storage.value));
+        storage.value.~U();
+        state = TaskState::empty;
+        return result;
     }
 
     coroutine_handle<> continuation;
@@ -500,16 +523,16 @@ struct TaskAccess {
         return RootResult<void>{Unit{}};
     }
 
-    // 取值时 T 的移动构造抛出：与 asResult 的其他路径一样接成错误。
+    // 取值时 T 的移动 / 复制构造抛出：与 asResult 的其他路径一样接成错误。
     template <class T> static Result<T> valueAsResult(Task<T>& task, std::false_type) {
 #if CO2_HAS_EXCEPTIONS
         try {
-            return Result<T>(takeResult(task));
+            return task.handle.promise().takeValueIntoResult();
         } catch (...) {
             return Result<T>(Error{std::current_exception()});
         }
 #else
-        return Result<T>(takeResult(task));
+        return task.handle.promise().takeValueIntoResult();
 #endif
     }
 

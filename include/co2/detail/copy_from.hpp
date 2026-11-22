@@ -28,5 +28,14 @@ struct CopyDisabled {
 template <class Self, bool Copyable>
 using CopyFrom = typename std::conditional<Copyable, Self, CopyDisabled>::type;
 
+template <int> struct TaggedDisabled {
+  private:
+    struct Key {};
+    explicit TaggedDisabled(Key) noexcept;
+};
+
+template <class T, bool Enabled, int Tag>
+using EnableTypeIf = typename std::conditional<Enabled, T, TaggedDisabled<Tag>>::type;
+
 } // namespace detail
 } // namespace co2

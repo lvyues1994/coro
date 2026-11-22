@@ -340,9 +340,9 @@ awaiter），在一个临时 Task 里等待它：
 
 | 取值方式 | 支持版本 |
 | --- | --- |
-| 直接 `syncWait(Task<T>)`，或通过 `syncWait` 等待返回 `T const&` 的自定义 awaiter | C++14 起 |
+| 直接 `syncWait(Task<T>)`、`syncWait(asResult(Task<T>))`，或通过 `syncWait` 等待返回 `T const&` 的自定义 awaiter | C++14 起 |
 | `syncWait(ValueAwaiter{})`，这个右值 awaiter 的 `await_resume()` 直接按值交出 `T` | C++14 起 |
-| 按左值借用上述按值返回的裸 awaiter、在父协程中等待 `Task<T>`、从 `fromCallback<T>` 按值取结果 | C++17 起 |
+| 按左值借用上述按值返回的裸 awaiter、在父协程中等待 `Task<T>`（或 `asResult(Task<T>)`）、从 `fromCallback<T>` 按值取结果 | C++17 起 |
 
 自定义 `operator_co_await()` 时，看它交出的 awaiter 是按值保存还是按引用借用。
 最后一行的入口在库内按值转发结果，C++14 会为这一步选择已删除的移动构造函数。
