@@ -2389,6 +2389,36 @@ struct FromMutableOnlySource {
     };
 };
 
+struct FromConstRampSource {
+    struct Source {};
+    enum class Constructor { mutableLvalue, constLvalue, mutableRvalue };
+    Constructor chosen;
+
+    FromConstRampSource(Source&) noexcept : chosen{Constructor::mutableLvalue} {}
+    FromConstRampSource(Source const&) noexcept : chosen{Constructor::constLvalue} {}
+    FromConstRampSource(Source&&) noexcept : chosen{Constructor::mutableRvalue} {}
+
+    struct promise_type {
+        Source source;
+        Source const& get_return_object() const noexcept { return source; }
+        co2::suspend_never initial_suspend() const noexcept { return {}; }
+        co2::suspend_never final_suspend() const noexcept { return {}; }
+        void return_void() const noexcept {}
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() const noexcept {}
+#endif
+    };
+};
+
+struct FromConstRampSourceWithoutMove : FromConstRampSource {
+    using FromConstRampSource::FromConstRampSource;
+    FromConstRampSourceWithoutMove(Source&&) = delete;
+};
+
+template <class Return>
+auto returnsFromConstSource() CO2_BEG(Return, ()) { CO2_RETURN(); }
+CO2_END
+
 } // namespace
 
 namespace co2 {
@@ -2596,6 +2626,10 @@ void protocolHardeningHolds() {
           &secondTarget);
     CHECK(returnsDecayedArray().ptr == globalArrayForRamp);
     CHECK(returnsDecayedFunction().fn(37) == 42);
+    using Constructor = FromConstRampSource::Constructor;
+    CHECK(returnsFromConstSource<FromConstRampSource>().chosen == Constructor::constLvalue);
+    CHECK(returnsFromConstSource<FromConstRampSourceWithoutMove>().chosen ==
+          Constructor::constLvalue);
 #if CO2_CPLUSPLUS >= 201703L
     CHECK(returnsFromMutableSource().value == 71);
 #endif

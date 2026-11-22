@@ -826,9 +826,8 @@ void driveInitialSuspend(CoroutineFrame<Promise, Params, Body, Allocator>& frame
 //   - 引用返回类型：在 initial_suspend 之前以隐式引用初始化绑定 get_return_object() 的结果
 //     （不误选代理上的 explicit 转换，且支持代理引用、纯右值代理与右值引用代理，不在协程体运行后
 //     或自销毁帧释放后再访问代理）；
-//   - 对象返回类型：以 std::decay 保存 get_return_object() 的返回值（支持数组引用与函数引用衰变；
-//     同型成员引用在 initial_suspend 前完成复制，异型代理在末尾直接构造 Return），返回时依次尝试
-//     Decayed&&、Decayed&、Decayed const& 构造 Return。
+//   - 对象返回类型：在 initial_suspend 前保存 getter 的返回值，数组和函数衰变为指针，
+//     其余对象保留原有的 cv 限定。挂起处理结束后，从副本直接构造 Return，优先尝试右值。
 template <class Return, class Promise, class Params, class Body, class Allocator>
 Return runRampNonVoid(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
                       Promise& promise, FrameHeader*& guardHeader, std::true_type) {
@@ -841,14 +840,16 @@ Return runRampNonVoid(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
 template <class Return, class Promise, class Params, class Body, class Allocator>
 Return runRampNonVoid(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
                       Promise& promise, FrameHeader*& guardHeader, std::false_type) {
-    using RawReturn = decltype(promise.get_return_object());
-    using Decayed = typename std::decay<RawReturn>::type;
-    Decayed returned(promise.get_return_object());
+    using Object = typename std::remove_reference<decltype(promise.get_return_object())>::type;
+    using Stored = typename std::conditional<
+        std::is_array<Object>::value or std::is_function<Object>::value,
+        typename std::decay<Object>::type, Object>::type;
+    Stored returned(promise.get_return_object());
     ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
     using Source = typename std::conditional<
-        std::is_constructible<Return, Decayed&&>::value, Decayed&&,
-        typename std::conditional<std::is_constructible<Return, Decayed&>::value,
-                                  Decayed&, Decayed const&>::type>::type;
+        std::is_constructible<Return, Stored&&>::value, Stored&&,
+        typename std::conditional<std::is_constructible<Return, Stored&>::value,
+                                  Stored&, Stored const&>::type>::type;
     return Return(static_cast<Source>(returned));
 }
 
