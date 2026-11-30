@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # review-fixes：合并进 main 之前先在全部作业上跑通；合并后从这里去掉。
+    branches: [main, review-fixes]
   pull_request:
     branches: [main]
 
