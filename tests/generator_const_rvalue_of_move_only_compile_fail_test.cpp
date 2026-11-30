@@ -43,5 +43,7 @@ void useThem() {
         static_cast<void>(p);
     for (auto const& s : copyableValues())
         static_cast<void>(s);
-    static_cast<void>(makeConstMoveOnly);
+    // 对照构建里 makeConstMoveOnly 没有别的使用者。调用它，而不是只写函数名：
+    // MSVC 对后者报 C4551（function call missing argument list）。
+    static_cast<void>(makeConstMoveOnly());
 }
