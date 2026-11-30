@@ -194,8 +194,9 @@ token 的基准：240 → 20 ns/await）。等待者不是 co2 自己的 promise
 
 `stop_source`/`stop_token`/`stop_callback` 与 `[thread.stoptoken]` 逐条一致：一个引用
 计数的状态（`references`/`sources`/`requested` 三个原子量 + 一把互斥锁保护的侵入式
-回调链表）。取消是协作式的：本阶段没有 awaitable 自动响应 stop，Task 体内以
-`token.stop_requested()` 检查；后续的 Event/timer 会注册 `stop_callback` 并提前完成。
+回调链表）。取消是协作式的：协程在 `scheduleOn`、`stopIfRequested()` 等取消点观察令牌并
+以已停止结束，也可在体内以 `token.stop_requested()` 自行检查；后续的 Event/timer 会注册
+`stop_callback` 并提前完成。
 
 ## 执行层
 
