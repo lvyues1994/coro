@@ -417,7 +417,7 @@ struct CapturedParam {
 
     template <class Arg>
     CapturedParam(CaptureInPlace, Arg&& arg) noexcept(
-        std::is_nothrow_constructible<T, Arg&&>::value) {
+        IsNothrowConstructible<T, Arg&&>::value) {
         struct DestroyOnFailure {
             T* built;
             ~DestroyOnFailure() {
@@ -441,7 +441,7 @@ template <class T> struct CapturedParam<T, true> {
 
     template <class Arg>
     CapturedParam(CaptureInPlace, Arg&& arg) noexcept(
-        std::is_nothrow_constructible<T, Arg&&>::value)
+        IsNothrowConstructible<T, Arg&&>::value)
         : value(std::forward<Arg>(arg)) {}
 
     CapturedParam(CapturedParam const&) = delete;

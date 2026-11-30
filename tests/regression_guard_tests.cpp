@@ -461,13 +461,34 @@ struct Extra {
     }
 };
 
+struct NothrowDefaultArgProbe {
+    NothrowDefaultArgProbe(int, Extra const& = {}) noexcept {}
+};
+
+// MSVC 的 __is_nothrow_constructible（甚至部分版本的 noexcept 表达式）可能忽略默认实参临时
+// 对象的 noexcept(false) 析构，把外层包装误标为 noexcept(true) 而在抛出时 std::terminate。
+// 编译器能正确判出该构造可抛时保留 noexcept；否则显式回退为 noexcept(false)，让委托构造与
+// 守卫回滚路径在 MSVC 上照常受测而不触发异常规范终止。
+constexpr bool compilerTracksDefaultArgDtorNoexcept =
+    not co2::detail::IsNothrowConstructible<NothrowDefaultArgProbe, int>::value;
+
 struct Tracked {
     Tracked() noexcept { ++live; }
-    Tracked(Tracked const&, Extra const& = {}) noexcept { ++live; }
-    Tracked(Tracked&&, Extra const& = {}) noexcept { ++live; }
+    Tracked(Tracked const&, Extra const& = {})
+        noexcept(compilerTracksDefaultArgDtorNoexcept) {
+        ++live;
+    }
+    Tracked(Tracked&&, Extra const& = {})
+        noexcept(compilerTracksDefaultArgDtorNoexcept) {
+        ++live;
+    }
     Tracked& operator=(Tracked const&) = delete;
     ~Tracked() { --live; }
 };
+
+static_assert(not co2::detail::IsNothrowConstructible<Tracked, Tracked const&>::value &&
+                  not co2::detail::IsNothrowConstructible<Tracked, Tracked&&>::value,
+              "Tracked construction must not be treated as noexcept when ~Extra throws");
 
 // 运行 action，它抛出的 int 在这里接住；返回接住的值（没有抛出时为 0）。
 template <class Action> int thrownBy(Action action) {

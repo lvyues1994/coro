@@ -344,10 +344,12 @@ template <class Make> EventLog runDetached(Make make, bool const finalReady) {
 }
 
 // ---------------------------------------------------------------------------
-// 场景 10：聚合类型的 promise。"能用参数副本构造 promise 就传入"在 C++20 起也包括圆括号
-// 聚合初始化：GCC 与 Clang 的原生协程都会拿第一个参数去初始化聚合 promise 的第一个成员，
-// co2 的 is_constructible 判断与它们一致。这也是库自己的 promise 类型不能是聚合的原因，
-// 见本文件末尾的静态断言。
+// 场景 10：聚合类型的 promise。C++20 起聚合可以用圆括号初始化（P0960），而
+// [dcl.fct.def.coroutine]/5.7 按构造函数重载决议选参数：
+//   - GCC 与 Clang 按直接初始化判断，拿第一个参数去初始化聚合 promise 的第一个成员（7）；
+//   - MSVC 严格做构造函数重载决议，聚合没有匹配的构造函数，退回默认初始化（-1）。
+// co2 按 is_constructible 判断，与 GCC / Clang 一致（固定核对 7），这也是库自己的 promise
+// 类型不能是聚合的原因（见本文件末尾的静态断言）；原生一侧接受 7 或 -1。
 
 template <class Lib> struct AggregateTask {
     struct promise_type {
@@ -375,6 +377,19 @@ template <class Make> EventLog runAggregate(Make make) {
     EventLog log;
     log.add("promise first member " + trace::intToString(make(7).promiseFirstMember));
     return log;
+}
+
+EventLog aggregateLog(int const member) {
+    EventLog log;
+    log.add("promise first member " + trace::intToString(member));
+    return log;
+}
+
+void compareAggregate(EventLog const& co2Log, EventLog const& stdLog) {
+    compare("aggregate promise is initialized from the parameters (co2)", co2Log,
+            aggregateLog(7));
+    if (stdLog.events == aggregateLog(-1).events) return;
+    compare("aggregate promise is initialized from the parameters", co2Log, stdLog);
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,8 +1034,7 @@ int main() {
             runDetached(co2Detached, true), runDetached(stdDetached, true));
     compare("final_suspend does not suspend (await_suspend -> false)",
             runDetached(co2Detached, false), runDetached(stdDetached, false));
-    compare("aggregate promise is initialized from the parameters",
-            runAggregate(co2Aggregate), runAggregate(stdAggregate));
+    compareAggregate(runAggregate(co2Aggregate), runAggregate(stdAggregate));
     compare("member function coroutine", runMember<Co2Widget>(),
             runMember<StdWidget>());
     compare("co_await lvalue uses the object in place",

@@ -46,7 +46,7 @@ template <class Inner> struct UnstoppableAwaiter {
         : inner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable))) {}
 
     UnstoppableAwaiter(UnstoppableAwaiter&& other) noexcept(
-        std::is_nothrow_constructible<Inner, InnerSource>::value)
+        IsNothrowConstructible<Inner, InnerSource>::value)
         : inner(static_cast<InnerSource>(other.inner)) {}
 
     UnstoppableAwaiter& operator=(UnstoppableAwaiter&&) = delete;

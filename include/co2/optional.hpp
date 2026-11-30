@@ -116,8 +116,8 @@ template <class T> struct optional {
     // （它不保证别名安全）。
     using CommitSource = typename std::conditional<
         not(detail::CanMoveConstruct<T>::value &&
-            std::is_nothrow_move_constructible<T>::value) &&
-            (std::is_nothrow_copy_constructible<T>::value ||
+            detail::IsNothrowMoveConstructible<T>::value) &&
+            (detail::IsNothrowCopyConstructible<T>::value ||
              not detail::CanMoveConstruct<T>::value),
         T const&, T&&>::type;
 
@@ -134,8 +134,8 @@ template <class T> struct optional {
         bool,
         Relocatable::value &&
             (std::is_same<RawU, T>::value ||
-             (std::is_nothrow_constructible<T, CommitSource>::value &&
-              (not std::is_nothrow_constructible<T, U&&>::value ||
+             (detail::IsNothrowConstructible<T, CommitSource>::value &&
+              (not detail::IsNothrowConstructible<T, U&&>::value ||
                (std::is_class<T>::value && not std::is_final<T>::value &&
                 std::is_class<RawU>::value))))>;
 
@@ -150,7 +150,7 @@ template <class T> struct optional {
 
     // 与 std 一致：被移动的一方仍然有值（一个被移走的 T）。
     optional(optional&& other) noexcept(
-        std::is_nothrow_constructible<T, MoveSource>::value)
+        detail::IsNothrowConstructible<T, MoveSource>::value)
         : optional() {
         if (other.engaged) construct(static_cast<MoveSource>(other.get()));
     }
@@ -191,7 +191,7 @@ template <class T> struct optional {
 
     optional&
     operator=(optional&& other) noexcept(
-        std::is_nothrow_constructible<T, MoveSource>::value) {
+        detail::IsNothrowConstructible<T, MoveSource>::value) {
         if (this == &other) return *this;
         if (not other.engaged) {
             reset();

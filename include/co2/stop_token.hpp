@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "co2/config.hpp"
+#include "co2/detail/value_traits.hpp"
 
 // co2：与 C++20 [thread.stoptoken] 同形的协作式取消：stop_source / stop_token /
 // stop_callback。语义逐条对齐标准：
@@ -296,7 +297,7 @@ template <class Callback> struct stop_callback : private detail::StopCallbackNod
     template <class C, class = typename std::enable_if<
                            std::is_constructible<Callback, C>::value>::type>
     explicit stop_callback(stop_token const& token_, C&& callback_) noexcept(
-        std::is_nothrow_constructible<Callback, C>::value)
+        detail::IsNothrowConstructible<Callback, C>::value)
         : detail::StopCallbackNode{&invokeThunk}, token{token_},
           callback(std::forward<C>(callback_)) {
         attach();
@@ -305,7 +306,7 @@ template <class Callback> struct stop_callback : private detail::StopCallbackNod
     template <class C, class = typename std::enable_if<
                            std::is_constructible<Callback, C>::value>::type>
     explicit stop_callback(stop_token&& token_, C&& callback_) noexcept(
-        std::is_nothrow_constructible<Callback, C>::value)
+        detail::IsNothrowConstructible<Callback, C>::value)
         : detail::StopCallbackNode{&invokeThunk}, token{std::move(token_)},
           callback(std::forward<C>(callback_)) {
         attach();

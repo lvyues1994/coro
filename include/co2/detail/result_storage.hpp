@@ -38,8 +38,8 @@ template <class T> struct ResultStorage {
 
     using CommitSource = typename std::conditional<
         not(CanMoveConstruct<T>::value &&
-            std::is_nothrow_move_constructible<T>::value) &&
-            (std::is_nothrow_copy_constructible<T>::value ||
+            IsNothrowMoveConstructible<T>::value) &&
+            (IsNothrowCopyConstructible<T>::value ||
              not CanMoveConstruct<T>::value),
         T const&, T&&>::type;
 
@@ -47,7 +47,7 @@ template <class T> struct ResultStorage {
     // 先委托给默认构造（codex5 扫描，同 codex5#2）：T 的移动构造函数若带默认实参，那个
     // 临时对象在值构造好之后才析构；委托完成后本对象已构造，异常退出时析构函数照常运行。
     ResultStorage(ResultStorage&& other) noexcept(
-        std::is_nothrow_constructible<T, MoveSource>::value)
+        IsNothrowConstructible<T, MoveSource>::value)
         : ResultStorage() {
         if (other.engaged) {
             emplace(static_cast<MoveSource>(other.get()));
@@ -56,7 +56,7 @@ template <class T> struct ResultStorage {
     }
 
     ResultStorage& operator=(ResultStorage&& other) noexcept(
-        std::is_nothrow_constructible<T, MoveSource>::value) {
+        IsNothrowConstructible<T, MoveSource>::value) {
         if (this == &other) return *this;
         if (not other.engaged) {
             reset();

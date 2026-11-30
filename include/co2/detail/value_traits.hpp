@@ -1,5 +1,6 @@
 #pragma once
 
+#include <new>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -8,6 +9,36 @@
 
 namespace co2 {
 namespace detail {
+
+// MSVC 的 __is_nothrow_constructible 在构造函数自身标了 noexcept、但默认实参的临时对象析构是
+// noexcept(false) 时会误判为 true，导致外层包装标上过强的 noexcept 而在临时对象析构抛出时触发
+// std::terminate。在标准特征为真时再用 placement new 的 noexcept 运算符复核完整表达式。
+template <class T, bool NothrowTrait = false,
+          bool IsRef = std::is_reference<T>::value, class... Args>
+struct IsNothrowConstructibleImpl : std::false_type {};
+
+template <class T, class... Args>
+struct IsNothrowConstructibleImpl<T, true, true, Args...> : std::true_type {};
+
+template <class T, class... Args>
+struct IsNothrowConstructibleImpl<T, true, false, Args...>
+    : std::integral_constant<
+          bool, noexcept(::new (static_cast<void*>(nullptr))
+                             T(std::declval<Args>()...))> {};
+
+template <class T, class... Args>
+struct IsNothrowConstructible
+    : IsNothrowConstructibleImpl<
+          T, std::is_nothrow_constructible<T, Args...>::value,
+          std::is_reference<T>::value, Args...> {};
+
+template <class T>
+using IsNothrowMoveConstructible = IsNothrowConstructible<
+    T, typename std::add_rvalue_reference<T>::type>;
+
+template <class T>
+using IsNothrowCopyConstructible = IsNothrowConstructible<
+    T, typename std::add_lvalue_reference<typename std::add_const<T>::type>::type>;
 
 template <bool...> struct BoolPack {};
 

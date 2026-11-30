@@ -67,8 +67,8 @@ template <class T> struct Result {
                                                  T&&, T const&>::type;
     using CommitSource = typename std::conditional<
         not(detail::CanMoveConstruct<T>::value &&
-            std::is_nothrow_move_constructible<T>::value) &&
-            (std::is_nothrow_copy_constructible<T>::value ||
+            detail::IsNothrowMoveConstructible<T>::value) &&
+            (detail::IsNothrowCopyConstructible<T>::value ||
              not detail::CanMoveConstruct<T>::value),
         T const&, T&&>::type;
 
@@ -92,13 +92,13 @@ template <class T> struct Result {
     // 对象在值构造好之后才析构。它抛出时委托的构造函数已经完成，析构函数照常运行，state
     // 已是 value，值被销毁；不委托时构造函数异常退出，析构函数不运行，值漏了。
     Result(ValueByValue value) noexcept(
-        std::is_nothrow_constructible<T, CommitSource>::value)
+        detail::IsNothrowConstructible<T, CommitSource>::value)
         : Result(Stopped{}) {
         constructFromByValue(value, detail::CanMoveConstruct<T>{});
     }
 
     Result(CopyOnlyConstSource const& value) noexcept(
-        std::is_nothrow_copy_constructible<T>::value)
+        detail::IsNothrowCopyConstructible<T>::value)
         : Result(Stopped{}) {
         constructFromCopyOnly(value, HasCopyOnlyFallback{});
     }
@@ -110,7 +110,7 @@ template <class T> struct Result {
                       not std::is_const<V>::value &&
                       std::is_constructible<T, V&>::value,
                   int>::type = 0>
-    Result(V& value) noexcept(std::is_nothrow_constructible<T, V&>::value)
+    Result(V& value) noexcept(detail::IsNothrowConstructible<T, V&>::value)
         : Result(Stopped{}) {
         constructValue(value);
     }
@@ -178,7 +178,7 @@ template <class T> struct Result {
     }
 
     Result(Result&& other) noexcept(
-        std::is_nothrow_constructible<T, MoveSource>::value)
+        detail::IsNothrowConstructible<T, MoveSource>::value)
         : Result(Stopped{}) {
         if (other.state == State::value)
             constructValue(static_cast<MoveSource>(other.storage.value));
@@ -189,8 +189,8 @@ template <class T> struct Result {
     // 按值接收（先构造替换副本 other，天然保持自别名安全），再销毁旧值并按 CommitSource
     // 放进存储：移动不抛就移动；移动可能抛而复制不抛（或只可复制）就用复制。
     Result& operator=(Result other) noexcept(
-        std::is_nothrow_constructible<T, MoveSource>::value &&
-        std::is_nothrow_constructible<T, CommitSource>::value) {
+        detail::IsNothrowConstructible<T, MoveSource>::value &&
+        detail::IsNothrowConstructible<T, CommitSource>::value) {
         destroy();
         state = State::stopped;
         if (other.state == State::value)

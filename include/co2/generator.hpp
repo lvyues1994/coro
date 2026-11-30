@@ -68,7 +68,7 @@ template <class Range> struct ElementsOf<Range, false> {
 
     ElementsOf(ElementsOf const&) = default;
     ElementsOf(ElementsOf&& other) noexcept(
-        std::is_nothrow_constructible<Range, Plain const&>::value)
+        IsNothrowConstructible<Range, Plain const&>::value)
         : range(static_cast<Plain const&>(other.range)) {}
 };
 
@@ -173,8 +173,8 @@ struct OwnedArray : OwnedArrayStorage<Elem, N> {
     }
 
     OwnedArray(OwnedArray&& other) noexcept(
-        std::is_nothrow_constructible<typename Base::Plain,
-                                      typename Base::RvalueElemSource>::value) {
+        IsNothrowConstructible<typename Base::Plain,
+                               typename Base::RvalueElemSource>::value) {
         this->moveFrom(other, std::make_index_sequence<N>{});
     }
 };
@@ -191,8 +191,8 @@ struct OwnedArray<Elem, N, false> : OwnedArrayStorage<Elem, N> {
     OwnedArray(OwnedArray const&) = delete;
 
     OwnedArray(OwnedArray&& other) noexcept(
-        std::is_nothrow_constructible<typename Base::Plain,
-                                      typename Base::RvalueElemSource>::value) {
+        IsNothrowConstructible<typename Base::Plain,
+                               typename Base::RvalueElemSource>::value) {
         this->moveFrom(other, std::make_index_sequence<N>{});
     }
 };
@@ -217,7 +217,7 @@ struct OwnedRange {
 
     explicit OwnedRange(R&& src) : value(static_cast<R&&>(src)) {}
     OwnedRange(OwnedRange&& other) noexcept(
-        std::is_nothrow_constructible<R, R&&>::value)
+        IsNothrowConstructible<R, R&&>::value)
         : value(static_cast<R&&>(other.value)) {}
     OwnedRange(OwnedRange const&) = default;
 };
@@ -229,7 +229,7 @@ template <class R> struct OwnedRange<R, false> {
     explicit OwnedRange(Plain const& src) : value(src) {}
     OwnedRange(OwnedRange const&) = default;
     OwnedRange(OwnedRange&& other) noexcept(
-        std::is_nothrow_constructible<R, Plain const&>::value)
+        IsNothrowConstructible<R, Plain const&>::value)
         : value(static_cast<Plain const&>(other.value)) {}
 };
 template <class R> R& unwrapRange(R& range) noexcept { return range; }
@@ -697,7 +697,7 @@ template <class Ref, class V> struct Generator {
         // reference 只是转换引用，不会抛出，保持 noexcept。
         reference operator*() const
             noexcept(std::is_reference<reference>::value ||
-                     std::is_nothrow_copy_constructible<reference>::value) {
+                     detail::IsNothrowCopyConstructible<reference>::value) {
             CO2_CONTRACT_CHECK(not atEnd());
             return static_cast<reference>(*root->current);
         }
