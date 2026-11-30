@@ -11,6 +11,17 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 所有 run 步骤用 bash（Windows runner 上是 Git Bash）。显式指定时 bash 带 pipefail：
+# 构建与测试步骤接了 tee 之后，命令失败照样让步骤失败。
+defaults:
+  run:
+    shell: bash
+
+env:
+  # 构建与测试步骤的输出另存一份。作业失败时 report-failure.sh 从里面摘出报错，发布成
+  # 注解：作业日志要登录才能读，注解匿名就能取到。
+  CO2_CI_LOG: ci-output.log
+
 jobs:
   build:
     name: ${{ matrix.compiler }} ${{ matrix.build_type }}
@@ -44,10 +55,14 @@ jobs:
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: ctest --test-dir build --output-on-failure --timeout 120 2>&1 | tee -a "$CO2_CI_LOG"
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
   # 库的最低要求是 C++14（上面的 build 作业）。这里用更新的标准把测试再编一遍、跑一遍：
   # 新标准带来的规则变化（弃用、C++20 的圆括号聚合初始化……）要在这里暴露，而不是在
@@ -76,10 +91,14 @@ jobs:
             -DCO2_TEST_CXX_STANDARD=${{ matrix.std }}
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: ctest --test-dir build --output-on-failure --timeout 120 2>&1 | tee -a "$CO2_CI_LOG"
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
   libcxx:
     name: clang++ libc++ C++20
@@ -101,10 +120,14 @@ jobs:
             -DCO2_TEST_CXX_STANDARD=20
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: ctest --test-dir build --output-on-failure --timeout 120 2>&1 | tee -a "$CO2_CI_LOG"
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
   # 禁用异常的构建：全部测试以 -fno-exceptions -fno-rtti 编译（CO2_TEST_NO_EXCEPTIONS）。
   # 库从编译器的开关得出 CO2_HAS_EXCEPTIONS，去掉 try / catch 与装异常的那一半；值、
@@ -134,10 +157,10 @@ jobs:
             -DCO2_TEST_NO_EXCEPTIONS=ON
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: ctest --test-dir build --output-on-failure --timeout 120 2>&1 | tee -a "$CO2_CI_LOG"
 
       # 编得过不等于真的没有异常：测试程序若仍引用异常运行时入口（某处漏了
       # CO2_HAS_EXCEPTIONS 的条件、某个头文件无条件地 throw），这里会失败。
@@ -152,6 +175,10 @@ jobs:
             fi
           done
           exit $status
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
   # 禁用异常的构建换了一套控制流（没有 catch 兜底、错误一路按值传），在 sanitizer 下也
   # 跑一遍。
@@ -185,14 +212,18 @@ jobs:
             -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --timeout 300
+        run: ctest --test-dir build --output-on-failure --timeout 300 2>&1 | tee -a "$CO2_CI_LOG"
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: second_deadlock_stack=1
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
   msvc:
     name: MSVC ${{ matrix.toolset }} ${{ matrix.build_type }}
@@ -214,13 +245,19 @@ jobs:
 
       # Visual Studio 生成器是多配置的：配置阶段不指定类型，构建与测试时用 --config / -C。
       - name: Configure
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Build
-        run: cmake --build build --config ${{ matrix.build_type }}
+        run: cmake --build build --config ${{ matrix.build_type }} 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Test
-        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --timeout 120
+        run: |
+          ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --timeout 120 \
+            2>&1 | tee -a "$CO2_CI_LOG"
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
   asan:
     name: ASan + UBSan (${{ matrix.compiler }})
@@ -245,13 +282,17 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --timeout 120
+        run: ctest --test-dir build --output-on-failure --timeout 120 2>&1 | tee -a "$CO2_CI_LOG"
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
   tsan:
     name: TSan
@@ -271,10 +312,10 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g"
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build 2>&1 | tee -a "$CO2_CI_LOG"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --timeout 300
+        run: ctest --test-dir build --output-on-failure --timeout 300 2>&1 | tee -a "$CO2_CI_LOG"
         env:
           TSAN_OPTIONS: second_deadlock_stack=1
 
@@ -283,9 +324,13 @@ jobs:
         run: |
           ctest --test-dir build --output-on-failure --timeout 300 \
             -R "thread-pool|when-all|spawn|callback|edge-case|scheduler" \
-            --repeat until-fail:5
+            --repeat until-fail:5 2>&1 | tee -a "$CO2_CI_LOG"
         env:
           TSAN_OPTIONS: second_deadlock_stack=1
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
   install:
     name: Install consumer (includedir ${{ matrix.includedir }})
