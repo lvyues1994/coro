@@ -3027,9 +3027,9 @@ CO2_END
 auto makeIntValueTask(int v) CO2_BEG(co2::Task<int>, (v)) { CO2_RETURN(v); }
 CO2_END
 
-// A3：TaskPromise::return_value 与 std::execution::task 相同（[task.promise]）：以实参直接
-// 初始化结果，不要求隐式转换，explicit 构造函数与 explicit 转换函数都参与。只有
-// Task<void> 没有 return_value。
+// A3：TaskPromise::return_value 与 std::execution::task 相同（[task.promise]）：按能否直接
+// 初始化结果做 SFINAE 约束，不要求隐式转换，explicit 构造函数与 explicit 转换函数都参与；
+// 无法构造 T 的实参与 Task<void> 均在重载决议阶段被 SFINAE 排除。
 template <class Promise, class Arg, class = void>
 struct CanCallTaskReturnValue : std::false_type {};
 
@@ -3039,10 +3039,34 @@ struct CanCallTaskReturnValue<
     decltype(static_cast<void>(std::declval<Promise&>().return_value(std::declval<Arg>())))>
     : std::true_type {};
 
+struct ImmovableTaskReturnElem {
+    ImmovableTaskReturnElem() = default;
+    ImmovableTaskReturnElem(ImmovableTaskReturnElem const&) = delete;
+    ImmovableTaskReturnElem(ImmovableTaskReturnElem&&) = delete;
+};
+
 static_assert(CanCallTaskReturnValue<co2::detail::TaskPromise<int>, short>::value,
               "TaskPromise<int> must accept a short");
+static_assert(CanCallTaskReturnValue<co2::detail::TaskPromise<std::unique_ptr<int>>,
+                                     int*>::value,
+              "TaskPromise<unique_ptr<int>> must accept int* via explicit constructor");
+static_assert(CanCallTaskReturnValue<co2::detail::TaskPromise<bool>,
+                                     std::unique_ptr<int> const&>::value,
+              "TaskPromise<bool> must accept unique_ptr const& via explicit operator bool");
+static_assert(CanCallTaskReturnValue<co2::detail::TaskPromise<std::tuple<CopyOnlyValue, int>>,
+                                     std::tuple<CopyOnlyValue, int>>::value,
+              "TaskPromise<tuple<CopyOnly, int>> must accept a same-type rvalue");
 static_assert(not CanCallTaskReturnValue<co2::detail::TaskPromise<void>, int>::value,
               "TaskPromise<void> must not accept return_value");
+static_assert(not CanCallTaskReturnValue<co2::detail::TaskPromise<int>, void*>::value,
+              "TaskPromise<int> must SFINAE-reject unrelated pointer types");
+static_assert(not CanCallTaskReturnValue<co2::detail::TaskPromise<std::unique_ptr<int>>,
+                                         int>::value,
+              "TaskPromise<unique_ptr<int>> must SFINAE-reject non-pointer int");
+static_assert(not CanCallTaskReturnValue<
+                  co2::detail::TaskPromise<std::tuple<ImmovableTaskReturnElem, int>>,
+                  std::tuple<ImmovableTaskReturnElem, int>>::value,
+              "TaskPromise<tuple<Immovable, int>> must SFINAE-reject immovable tuple");
 
 auto returnsVectorFromCount() CO2_BEG(co2::Task<std::vector<int>>, ()) {
     CO2_RETURN(std::size_t{3}); // explicit vector(size_type)
@@ -4679,6 +4703,41 @@ auto noopWhenAllVoidChild() CO2_BEG(co2::Task<void>, ()) {
 }
 CO2_END
 
+// rangeGenerator 的工厂 lambda 按 decltype(auto) 保留返回类型（C++14 下返回 const CopyOnly
+// 迭代器纯右值时不剥离顶层 const）。
+struct ConstCopyOnlyIter {
+    int const* ptr;
+    explicit ConstCopyOnlyIter(int const* const p) noexcept : ptr{p} {}
+    ConstCopyOnlyIter(ConstCopyOnlyIter const&) noexcept = default;
+    ConstCopyOnlyIter(ConstCopyOnlyIter&&) = delete;
+    int const& operator*() const noexcept { return *ptr; }
+    ConstCopyOnlyIter& operator++() noexcept {
+        ++ptr;
+        return *this;
+    }
+    bool operator!=(ConstCopyOnlyIter const& other) const noexcept {
+        return ptr != other.ptr;
+    }
+};
+
+struct ConstPrvalueIterRange {
+    int items[2]{4, 6};
+    ConstCopyOnlyIter const begin() const noexcept {
+        ConstCopyOnlyIter const it{items};
+        return it;
+    }
+    ConstCopyOnlyIter const end() const noexcept {
+        ConstCopyOnlyIter const it{items + 2};
+        return it;
+    }
+};
+
+auto yieldsFromConstPrvalueIterRange()
+    CO2_BEG(co2::Generator<int>, (), ConstPrvalueIterRange const range{};) {
+    CO2_YIELD(co2::elements_of(range));
+}
+CO2_END
+
 void independentAuditRoundSevenGuardsHold() {
 #if CO2_CPLUSPLUS >= 201703L
     // P2 #1：公开同步根 syncWait(whenAll(Task<CopyOnly>, Task<vector<unique_ptr<int>>>))
@@ -4732,6 +4791,10 @@ void independentAuditRoundSevenGuardsHold() {
         for (auto const& e : yieldsFromExplicitConstRvalueArray())
             arrOut.push_back(e.value);
         CHECK((arrOut == std::vector<int>{19, 19}));
+
+        std::vector<int> iterOut;
+        for (int const v : yieldsFromConstPrvalueIterRange()) iterOut.push_back(v);
+        CHECK((iterOut == std::vector<int>{4, 6}));
     }
 
     // P3 #3：whenAll 可移动结果 + 尾随 void 移动次数不劣化（直接驱动 <= 9，C++17+ <= 3）

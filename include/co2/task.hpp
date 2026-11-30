@@ -91,6 +91,13 @@ template <class U, class Value> struct TaskReturnSource<U, Value, true> {
         U const&, Value&&>::type;
 };
 
+template <class U, class Value, bool IsVoid = std::is_void<U>::value>
+struct CanConstructTaskReturn
+    : CanDirectConstructFrom<U, typename TaskReturnSource<U, Value>::type> {};
+
+template <class U, class Value>
+struct CanConstructTaskReturn<U, Value, true> : std::false_type {};
+
 template <class T>
 using IsStrictCopyOnly =
     std::integral_constant<bool, not CanMoveConstruct<T>::value &&
@@ -142,14 +149,15 @@ template <class T> struct TaskPromise {
     FinalAwaiter final_suspend() noexcept { return {}; }
 
     // 与 std::execution::task 相同（[task.promise]）：以 std::forward<Value>(value) 直接
-    // 初始化结果，不要求能隐式转换，explicit 构造函数同样参与；Value 默认为 T，所以
-    // CO2_RETURN({1, 2}) 可用。圆括号是有意的：泛型 T 上花括号可能选中 initializer_list
-    // 构造函数。比标准多接受一种写法，见 TaskReturnSource。
+    // 初始化结果，按可构造性做 SFINAE 约束而不要求隐式转换，explicit 构造函数与转换函数
+    // 同样参与；Value 默认为 T，所以 CO2_RETURN({1, 2}) 可用。圆括号是有意的：泛型 T 上
+    // 花括号可能选中 initializer_list 构造函数。比标准多接受一种写法，见 TaskReturnSource。
     // state 与构造在同一个完整表达式里置位（codex4 扫描）：U 的构造函数经隐式转换取实参
     // 时，转换出的临时对象的析构若抛出，值已经构造好，fail() 要看到 state 为 value 才会
     // 先销毁它。
     template <class Value = T, class U = T,
-              class = typename std::enable_if<not std::is_void<U>::value>::type>
+              class = typename std::enable_if<
+                  CanConstructTaskReturn<U, Value>::value>::type>
     void return_value(Value&& value) {
         using Source = typename TaskReturnSource<U, Value>::type;
         void* const at = std::addressof(storage.value);

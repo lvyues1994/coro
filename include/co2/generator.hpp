@@ -845,10 +845,10 @@ auto rangeGenerator(Range range)
     CO2_BEG((Generator<Ref, V>), (range),
             ::co2::detail::LateInit<::co2::detail::RangeBeginIterator<Range>> first;
             ::co2::detail::LateInit<::co2::detail::RangeEndSentinel<Range>> last;) {
-    first.emplaceFrom([&] {
+    first.emplaceFrom([&]() -> decltype(auto) {
         return ::co2::detail::range_access::rangeBegin(::co2::detail::unwrapRange(range));
     });
-    last.emplaceFrom([&] {
+    last.emplaceFrom([&]() -> decltype(auto) {
         return ::co2::detail::range_access::rangeEnd(::co2::detail::unwrapRange(range));
     });
     for (; first.get() != last.get(); ++first.get()) {

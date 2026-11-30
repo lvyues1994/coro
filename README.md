@@ -105,9 +105,13 @@ auto parent() CO2_BEG(co2::Task<int>, (), co2::Task<int> kept; int a{}; int b{};
 CO2_END
 ```
 
-`CO2_RETURN(e)` 以 `e` 直接初始化结果，与 `std::execution::task` 的 `return_value` 相同：
-不要求 `e` 能隐式转换成 `T`，`explicit` 构造函数同样可用——`Task<std::unique_ptr<int>>`
-里可以写 `CO2_RETURN(new int{1})`。花括号列表可以直接写：`CO2_RETURN({1, 2})`。
+`Task<T>` 的 `return_value` 以 `CO2_RETURN(e)` 的实参 `e` 直接初始化结果，与
+`std::execution::task` 相同（`CO2_RETURN(e)` 本身只是调用 `promise.return_value(e)`，
+自定义 `promise_type` 仍按各自的形参规则转换）：不要求 `e` 能隐式转换成 `T`，`explicit`
+构造函数与转换函数同样可用——`Task<std::unique_ptr<int>>` 里可以写
+`CO2_RETURN(new int{1})`；花括号列表可以直接写：`CO2_RETURN({1, 2})`。比标准多接受一种
+C++14 兼容写法：同型非 `volatile` 右值不能移动构造 `T`（如删除了移动构造）但能从
+`T const&` 复制时，退回按 `T const&` 复制。
 
 `Task` 的析构销毁帧。**已启动、未完成**的 Task 挂起在某个操作上，销毁它是契约违规；
 未启动或已完成的可随时销毁。
