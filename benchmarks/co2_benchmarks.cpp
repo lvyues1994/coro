@@ -219,15 +219,22 @@ double awaitChildOnThreads(int const threads, bool const sharedToken) {
     co2::stop_source shared;
     return nanosecondsPerOp(static_cast<std::size_t>(ops), [&] {
         auto workers = std::vector<std::thread>{};
+        auto results = std::vector<long>(static_cast<std::size_t>(threads), 0L);
+        workers.reserve(static_cast<std::size_t>(threads));
         for (auto index = 0; index != threads; ++index) {
-            workers.emplace_back([&shared, sharedToken] {
+            auto* const slot = &results[static_cast<std::size_t>(index)];
+            workers.emplace_back([&shared, sharedToken, slot] {
                 co2::stop_source own;
                 auto token = sharedToken ? shared.get_token() : own.get_token();
-                sink = *co2::syncWait(awaitsLeaves(ops), std::move(token));
+                *slot = *co2::syncWait(awaitsLeaves(ops), std::move(token));
             });
         }
         for (auto& worker : workers)
             worker.join();
+        long total = 0;
+        for (auto const value : results)
+            total += value;
+        sink = total;
     });
 }
 
