@@ -513,8 +513,19 @@ template <class Task, class Make> EventLog runStartThrows(Make make, bool const 
 
 // ---------------------------------------------------------------------------
 // 场景 13：协程按值返回，但 get_return_object() 返回 promise 内部成员的左值引用。
-// 按 [dcl.fct.def.coroutine]/7，返回对象在 initial_suspend 之前完成复制，协程体后续修改
-// 该成员不会改变返回值；final_suspend 自销毁帧时也不会在帧释放后解引用成员。
+// co2 在 initial_suspend 之前完成复制，协程体后续修改该成员不会改变返回值；
+// final_suspend 自销毁帧时也不会在帧释放后解引用成员。
+//
+// 原生协程在这里不一致。get_return_object() 的类型是引用、与协程的返回类型不同时，
+// 返回对象何时从它初始化，[dcl.fct.def.coroutine]/7 的措辞没有说清（CWG 2563，尚未
+// 决议）：
+//   - GCC 13 / 14、Clang 18：调用 get_return_object() 时当场转换；
+//   - GCC 15 / 16：按 CWG 2563 的提议决议，协程第一次回到调用方时才 return gro，这时
+//     协程体已经跑过，读到的是它改过之后的成员。
+// co2 当场转换，这一点固定核对；原生一侧两种都接受，由场景 13 量出是哪一种，场景 14
+// 里引用形式的代理按它核对。
+
+enum class ReferenceGro { eager, late };
 
 template <class Lib, bool RetainFrame> struct PromiseMemberTicket {
     int number;
@@ -591,9 +602,29 @@ EventLog runStdMemberTicket() {
     return log;
 }
 
+EventLog memberTicketLog(int const number) {
+    EventLog log;
+    log.add("retained " + trace::intToString(number));
+    log.add("self-destroying " + trace::intToString(number));
+    return log;
+}
+
+// 协程体把成员从 1 改成 9：当场复制得到 1，延迟到返回时才复制得到 9。返回原生一侧的做法。
+ReferenceGro compareMemberTicket(EventLog const& co2Log, EventLog const& stdLog) {
+    compare("value return initialized from promise member reference before body runs "
+            "(co2 against the eager copy)",
+            co2Log, memberTicketLog(1));
+    if (stdLog.events == memberTicketLog(9).events) return ReferenceGro::late;
+    compare("value return initialized from promise member reference before body runs",
+            co2Log, stdLog);
+    return ReferenceGro::eager;
+}
+
 // ---------------------------------------------------------------------------
 // 场景 14：协程声明返回引用 Box&，get_return_object() 返回代理（promise 成员左值引用、
-// 纯右值代理、右值引用代理）。代理到 Box& 的转换发生在 initial_suspend 之前。
+// 纯右值代理、右值引用代理）。co2 里代理到 Box& 的转换发生在 initial_suspend 之前。
+// 引用形式的两种代理在原生协程里转换时机不一致（见场景 13），由 checkReferenceProxies
+// 单独核对，不进差分序列。
 
 struct RefBox {
     int id;
@@ -790,11 +821,30 @@ CO2_END
 
 HeterogeneousImmovable<StdLib, true> stdHeterogeneousThrows() { co_return; }
 
+// 协程体（return_void）把代理从 boxOne 改指 boxTwo：当场转换得到 boxOne，延迟到返回时
+// 才转换得到 boxTwo。co2 必须是 boxOne；原生一侧与场景 13 量出的做法一致。
+void checkReferenceProxies(ReferenceGro const native) {
+    RefBox& fromCo2 = co2ProxyRefCoro();
+    lastCo2ProxyRefFrame.destroy();
+    RefBox& fromStdLvalue = stdProxyRefCoro();
+    lastStdProxyRefFrame.destroy();
+    RefBox& fromStdRvalue = stdRvalueProxyRefCoro(Co2RvalueProxyRefTag{});
+
+    RefBox const& expectedStd = native == ReferenceGro::late ? boxTwo : boxOne;
+    if (&fromCo2 == &boxOne && &fromStdLvalue == &expectedStd &&
+        &fromStdRvalue == &expectedStd)
+        return;
+    std::cerr << "differential mismatch in scenario reference proxy return\n"
+              << "  co2 lvalue proxy: box " << fromCo2.id << " (expected 1)\n"
+              << "  std lvalue proxy: box " << fromStdLvalue.id << " (expected "
+              << expectedStd.id << ")\n"
+              << "  std rvalue proxy: box " << fromStdRvalue.id << " (expected "
+              << expectedStd.id << ")\n";
+    std::exit(EXIT_FAILURE);
+}
+
 EventLog runCo2ProxyAndHeterogeneous() {
     EventLog log;
-    RefBox& r1 = co2ProxyRefCoro();
-    log.add("lvalue-proxy " + trace::intToString(r1.id));
-    lastCo2ProxyRefFrame.destroy();
     RefBox const& dual = co2DualProxyRefCoro();
     log.add("dual-proxy " + trace::intToString(dual.id));
 
@@ -816,15 +866,16 @@ EventLog runCo2ProxyAndHeterogeneous() {
 
 EventLog runStdProxyAndHeterogeneous() {
     EventLog log;
-    RefBox& r1 = stdProxyRefCoro();
-    log.add("lvalue-proxy " + trace::intToString(r1.id));
-    lastStdProxyRefFrame.destroy();
     RefBox const& dual = stdDualProxyRefCoro();
     log.add("dual-proxy " + trace::intToString(dual.id));
 
-    RefBox& r2 = stdPrvalueProxyRefCoro(Co2PrvalueProxyRefTag{});
-    RefBox& r3 = stdRvalueProxyRefCoro(Co2RvalueProxyRefTag{});
-    if (&r2 != &boxOne || &r3 != &boxOne) std::exit(EXIT_FAILURE);
+    // 纯右值代理不引用 promise，何时转换都得到 boxOne。
+    RefBox& fromPrvalue = stdPrvalueProxyRefCoro(Co2PrvalueProxyRefTag{});
+    if (&fromPrvalue != &boxOne) {
+        std::cerr << "std prvalue proxy return: box " << fromPrvalue.id
+                  << " (expected 1)\n";
+        std::exit(EXIT_FAILURE);
+    }
 
     heterogenousObservedState = 1;
     heterogenousConstructed = 0;
@@ -975,8 +1026,9 @@ int main() {
     compare("co_await lvalue uses the object in place",
             runAwaitsLvalue<Co2Lib, C::VoidTask>(co2AwaitsLvalue),
             runAwaitsLvalue<StdLib, S::VoidTask>(stdAwaitsLvalue));
-    compare("value return initialized from promise member reference before body runs",
-            runCo2MemberTicket(), runStdMemberTicket());
+    auto const nativeReferenceGro =
+        compareMemberTicket(runCo2MemberTicket(), runStdMemberTicket());
+    checkReferenceProxies(nativeReferenceGro);
     compare("proxy reference return and heterogeneous immovable return",
             runCo2ProxyAndHeterogeneous(), runStdProxyAndHeterogeneous());
     compare("forwarding parameter decltype and const coroutine_handle await_suspend",
