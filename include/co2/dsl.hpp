@@ -33,11 +33,14 @@
 #define CO2_DETAIL_CAPTURE_FORWARD(name)                                               \
     {::co2::detail::CaptureInPlace{}, ::std::forward<decltype(name)>(name)},
 #define CO2_DETAIL_CAPTURE_LVALUE(name) this->name.value,
-// Body 通过引用访问帧里的参数副本；引用类型的参数按引用折叠仍是同一个引用。
-#define CO2_DETAIL_CAPTURE_REF(name) CO2_DETAIL_PP_CAT(_co2_capture_type_, name) & name;
+// Body 通过引用访问帧里的参数副本；右值引用参数保持 T&& 以对齐标准协程的 decltype(name)。
+#define CO2_DETAIL_CAPTURE_REF(name)                                                   \
+    typename ::co2::detail::BodyParamRef<                                              \
+        CO2_DETAIL_PP_CAT(_co2_capture_type_, name)>::type name;
 // 引用与下面的 self 指针都用花括号绑定，避免把成员名展开成同名函数式宏。
 #define CO2_DETAIL_CAPTURE_BIND(name)                                                  \
-    , name{_co2_params.name.value}
+    , name{static_cast<typename ::co2::detail::BodyParamRef<                           \
+          CO2_DETAIL_PP_CAT(_co2_capture_type_, name)>::type>(_co2_params.name.value)}
 
 // 成员函数协程（CO2_BEG_MEMBER，object_parameter 为 1）多出的几处：隐式对象参数是第一个
 // 协程参数（[dcl.fct.def.coroutine]/4）。this 作为指针 `self` 存进参数副本，排在最前；
@@ -290,7 +293,7 @@
     CO2_DETAIL_AWAIT(static_cast<void>, expression, CO2_DETAIL_SUSPEND_POINT_ID)
 
 #define CO2_AWAIT_SET(variable, expression)                                            \
-    CO2_DETAIL_AWAIT(variable =, expression, CO2_DETAIL_SUSPEND_POINT_ID)
+    CO2_DETAIL_AWAIT((variable) =, expression, CO2_DETAIL_SUSPEND_POINT_ID)
 
 // 表达式含 lambda 时 decltype 不可用，显式给出 awaitable 的类型。类型含逗号（模板实参）
 // 时用括号包裹：CO2_AWAIT_AS((Awaitable<A, B>), e)。
@@ -310,7 +313,7 @@
     CO2_DETAIL_AWAIT_IMPL(                                                             \
         (::co2::detail::AwaiterFor<_co2_promise_type,                                  \
                                    CO2_DETAIL_PP_REMOVE_PARENS(awaitable_type)>),      \
-        variable =, _co2_context.transform(expression), CO2_DETAIL_SUSPEND_POINT_ID)
+        (variable) =, _co2_context.transform(expression), CO2_DETAIL_SUSPEND_POINT_ID)
 
 // co_yield e ≡ co_await promise.yield_value(e)。
 #define CO2_YIELD(...)                                                                 \

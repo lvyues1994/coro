@@ -12,6 +12,7 @@
 #include "co2/detail/exception_pointer_slot.hpp"
 #include "co2/detail/late_init.hpp"
 #include "co2/detail/result_storage.hpp"
+#include "co2/detail/value_traits.hpp"
 
 // co2：与 std::generator<Ref, V> 同形的同步生成器。
 //
@@ -37,7 +38,265 @@ struct default_sentinel_t {};
 
 namespace detail {
 
-template <class Range> struct ElementsOf { Range range; };
+template <class Range,
+          bool MoveRange = std::is_reference<Range>::value ||
+                           CanDirectConstructFrom<Range, Range&&>::value>
+struct ElementsOf {
+    Range range;
+
+    template <class Arg,
+              typename std::enable_if<
+                  not std::is_same<typename std::decay<Arg>::type, ElementsOf>::value &&
+                      CanDirectConstructFrom<Range, Arg&&>::value,
+                  int>::type = 0>
+    ElementsOf(Arg&& arg) : range(std::forward<Arg>(arg)) {}
+
+    ElementsOf(ElementsOf const&) = default;
+    ElementsOf(ElementsOf&&) = default;
+};
+
+template <class Range> struct ElementsOf<Range, false> {
+    using Plain = typename std::remove_cv<Range>::type;
+    Range range;
+
+    template <class Arg,
+              typename std::enable_if<
+                  not std::is_same<typename std::decay<Arg>::type, ElementsOf>::value &&
+                      CanDirectConstructFrom<Range, Arg&&>::value,
+                  int>::type = 0>
+    ElementsOf(Arg&& arg) : range(std::forward<Arg>(arg)) {}
+
+    ElementsOf(ElementsOf const&) = default;
+    ElementsOf(ElementsOf&& other) noexcept(
+        std::is_nothrow_constructible<Range, Plain const&>::value)
+        : range(static_cast<Plain const&>(other.range)) {}
+};
+
+struct OwnedArrayElementsTag {};
+
+template <class Elem, std::size_t N> struct OwnedArrayStorage {
+    using Plain = typename std::remove_cv<Elem>::type;
+    using StoredElem =
+        typename std::conditional<std::is_const<Elem>::value, Plain const, Plain>::type;
+    using RvalueElemSource = typename std::conditional<
+        std::is_const<Elem>::value
+            ? not std::is_constructible<Plain, Plain const&>::value
+            : CanMoveConstruct<Plain>::value,
+        StoredElem&&, Plain const&>::type;
+
+    alignas(Plain) unsigned char storage[N * sizeof(Plain)];
+
+    OwnedArrayStorage() noexcept {}
+    ~OwnedArrayStorage() { destroyPrefix(N); }
+
+    template <class... Args> void constructAll(Args&&... args) {
+        struct DestroyOnThrow {
+            OwnedArrayStorage* target;
+            std::size_t built;
+            ~DestroyOnThrow() {
+                if (target != nullptr) target->destroyPrefix(built);
+            }
+        } guard{this, 0U};
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winit-list-lifetime"
+#endif
+        int const ordered[] = {
+            0, (static_cast<void>(::new (slotAt(guard.built))
+                                      Plain(std::forward<Args>(args))),
+                ++guard.built, 0)...};
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+        static_cast<void>(ordered);
+        guard.target = nullptr;
+    }
+
+    template <std::size_t... Index>
+    void copyFrom(OwnedArrayStorage const& other, std::index_sequence<Index...>) {
+        constructAll(other.elementAt(Index)...);
+    }
+
+    template <std::size_t... Index>
+    void moveFrom(OwnedArrayStorage& other, std::index_sequence<Index...>) {
+        constructAll(static_cast<RvalueElemSource>(other.elementAt(Index))...);
+    }
+
+    StoredElem* begin() noexcept {
+        return ::co2::detail::launderPointer(reinterpret_cast<StoredElem*>(storage));
+    }
+    StoredElem* end() noexcept { return begin() + N; }
+    Plain const* begin() const noexcept {
+        return ::co2::detail::launderPointer(reinterpret_cast<Plain const*>(storage));
+    }
+    Plain const* end() const noexcept { return begin() + N; }
+
+  private:
+    void* slotAt(std::size_t const index) noexcept {
+        return static_cast<void*>(storage + index * sizeof(Plain));
+    }
+
+    StoredElem& elementAt(std::size_t const index) noexcept {
+        return *::co2::detail::launderPointer(
+            reinterpret_cast<StoredElem*>(storage + index * sizeof(Plain)));
+    }
+
+    Plain const& elementAt(std::size_t const index) const noexcept {
+        return *::co2::detail::launderPointer(
+            reinterpret_cast<Plain const*>(storage + index * sizeof(Plain)));
+    }
+
+    void destroyPrefix(std::size_t count) noexcept {
+        while (count != 0U) {
+            --count;
+            ::co2::detail::launderPointer(
+                reinterpret_cast<Plain*>(storage + count * sizeof(Plain)))
+                ->~Plain();
+        }
+    }
+};
+
+template <class Elem, std::size_t N,
+          bool Copyable = std::is_constructible<
+              typename std::remove_cv<Elem>::type,
+              typename std::remove_cv<Elem>::type const&>::value>
+struct OwnedArray : OwnedArrayStorage<Elem, N> {
+    using Base = OwnedArrayStorage<Elem, N>;
+
+    template <class... Args>
+    explicit OwnedArray(OwnedArrayElementsTag, Args&&... args) {
+        this->constructAll(std::forward<Args>(args)...);
+    }
+
+    OwnedArray(OwnedArray const& other) {
+        this->copyFrom(other, std::make_index_sequence<N>{});
+    }
+
+    OwnedArray(OwnedArray&& other) noexcept(
+        std::is_nothrow_constructible<typename Base::Plain,
+                                      typename Base::RvalueElemSource>::value) {
+        this->moveFrom(other, std::make_index_sequence<N>{});
+    }
+};
+
+template <class Elem, std::size_t N>
+struct OwnedArray<Elem, N, false> : OwnedArrayStorage<Elem, N> {
+    using Base = OwnedArrayStorage<Elem, N>;
+
+    template <class... Args>
+    explicit OwnedArray(OwnedArrayElementsTag, Args&&... args) {
+        this->constructAll(std::forward<Args>(args)...);
+    }
+
+    OwnedArray(OwnedArray const&) = delete;
+
+    OwnedArray(OwnedArray&& other) noexcept(
+        std::is_nothrow_constructible<typename Base::Plain,
+                                      typename Base::RvalueElemSource>::value) {
+        this->moveFrom(other, std::make_index_sequence<N>{});
+    }
+};
+
+template <class T, std::size_t N, std::size_t... Index>
+OwnedArray<T, N> makeOwnedArray(T (&&array)[N], std::index_sequence<Index...>) {
+    using Plain = typename std::remove_cv<T>::type;
+    static_assert(not std::is_array<Plain>::value,
+                  "co2::elements_of does not support multidimensional rvalue arrays");
+    using Source = typename std::conditional<
+        std::is_const<T>::value
+            ? not std::is_constructible<Plain, Plain const&>::value
+            : CanMoveConstruct<Plain>::value,
+        T&&, Plain const&>::type;
+    return OwnedArray<T, N>(OwnedArrayElementsTag{},
+                            static_cast<Source>(array[Index])...);
+}
+
+template <class R, bool MoveFromRvalue = CanDirectConstructFrom<R, R&&>::value>
+struct OwnedRange {
+    R value;
+
+    explicit OwnedRange(R&& src) : value(static_cast<R&&>(src)) {}
+    OwnedRange(OwnedRange&& other) noexcept(
+        std::is_nothrow_constructible<R, R&&>::value)
+        : value(static_cast<R&&>(other.value)) {}
+    OwnedRange(OwnedRange const&) = default;
+};
+
+template <class R> struct OwnedRange<R, false> {
+    using Plain = typename std::remove_cv<R>::type;
+    R value;
+
+    explicit OwnedRange(Plain const& src) : value(src) {}
+    OwnedRange(OwnedRange const&) = default;
+    OwnedRange(OwnedRange&& other) noexcept(
+        std::is_nothrow_constructible<R, Plain const&>::value)
+        : value(static_cast<Plain const&>(other.value)) {}
+};
+template <class R> R& unwrapRange(R& range) noexcept { return range; }
+template <class R> R& unwrapRange(OwnedRange<R>& owned) noexcept { return owned.value; }
+
+template <class Range, bool IsLvalue = std::is_lvalue_reference<Range>::value>
+struct ElementsOfBuilder {
+    static ElementsOf<Range> make(Range& range) noexcept {
+        return ElementsOf<Range>{range};
+    }
+};
+
+template <class Range> struct ElementsOfBuilder<Range, false> {
+    using Plain = typename std::remove_cv<Range>::type;
+    using InitSource = typename std::conditional<
+        CanDirectConstructFrom<Range, Range&&>::value, Range&&, Plain const&>::type;
+
+    static ElementsOf<Range> make(Range& range) {
+        return ElementsOf<Range>(static_cast<InitSource>(range));
+    }
+};
+
+enum class ElementsKind {
+    lvalueBorrow,
+    sameGenerator,
+    rvalueArray,
+    copyOnlyRvalue,
+    rvalueOwned
+};
+
+template <class RawRange,
+          bool = CanDirectConstructFrom<RawRange, RawRange&&>::value>
+struct SelectOwnedElementsKind {
+    using type = std::integral_constant<ElementsKind, ElementsKind::rvalueOwned>;
+};
+
+template <class RawRange>
+struct SelectOwnedElementsKind<RawRange, false> {
+    using type = std::integral_constant<ElementsKind, ElementsKind::copyOnlyRvalue>;
+};
+
+template <class RawRange, class Ref, class V,
+          bool IsSameGen = std::is_same<RawRange, Generator<Ref, V>>::value,
+          bool IsArray = std::is_array<RawRange>::value>
+struct SelectRvalueElementsKind : SelectOwnedElementsKind<RawRange> {};
+
+template <class RawRange, class Ref, class V, bool IsArray>
+struct SelectRvalueElementsKind<RawRange, Ref, V, true, IsArray> {
+    using type = std::integral_constant<ElementsKind, ElementsKind::sameGenerator>;
+};
+
+template <class RawRange, class Ref, class V>
+struct SelectRvalueElementsKind<RawRange, Ref, V, false, true> {
+    using type = std::integral_constant<ElementsKind, ElementsKind::rvalueArray>;
+};
+
+// 先按左值引用偏特化短路：借用左值时不实例化范围类型的移动构造或完整性特征，支持仅前置
+// 声明的不完整类型配合 ADL begin/end 使用。
+template <class Range, class Ref, class V,
+          bool IsLvalue = std::is_lvalue_reference<Range>::value>
+struct SelectElementsKind {
+    using type = std::integral_constant<ElementsKind, ElementsKind::lvalueBorrow>;
+};
+
+template <class Range, class Ref, class V>
+struct SelectElementsKind<Range, Ref, V, false>
+    : SelectRvalueElementsKind<typename std::remove_reference<Range>::type, Ref, V> {};
 
 // 成对选择范围协议：内置数组 → 成对且形成合法（可解引用、可递增、可判不等）迭代器/哨兵的
 // 成员 begin/end → 成对的 ADL 非成员 begin/end。按协议枚举分派到独立的类模板特化，避免在
@@ -135,6 +394,33 @@ template <class> struct AlwaysFalse : std::false_type {};
 
 struct NoAwaitInGenerator {};
 
+struct EmptyYieldStorage {
+    void reset() noexcept {}
+};
+
+// 只在需要把 yield 的临时值或复制品保存在本帧时才内嵌 ResultStorage<Stored>：
+// 非 const 左值引用（Generator<Big&>、Generator<int(&)[N], V>、前置声明类型的引用）与
+// 不可移动不可复制的 const 引用只通过 Element* current 传递原对象地址，不占元素存储，
+// 也不对非 const 左值引用的目标类型求值构造特征或触发数组静态断言。
+template <class Stored, class Yielded,
+          bool = std::is_object<Stored>::value && not std::is_array<Stored>::value &&
+                 (not std::is_lvalue_reference<Yielded>::value ||
+                  std::is_const<typename std::remove_reference<Yielded>::type>::value)>
+struct GeneratorStoredSlot {
+    static constexpr bool needed = false;
+    static constexpr bool copyable = false;
+    using type = EmptyYieldStorage;
+};
+
+template <class Stored, class Yielded>
+struct GeneratorStoredSlot<Stored, Yielded, true> {
+    static constexpr bool copyable =
+        std::is_constructible<Stored, Stored const&>::value;
+    static constexpr bool needed = CanMoveConstruct<Stored>::value || copyable;
+    using type =
+        typename std::conditional<needed, ResultStorage<Stored>, EmptyYieldStorage>::type;
+};
+
 template <class Ref, class V> struct GeneratorPromise {
     using Traits = GeneratorTraits<Ref, V>;
     using yielded = typename Traits::yielded;
@@ -203,12 +489,9 @@ template <class Ref, class V> struct GeneratorPromise {
 
     template <class U = yielded,
               class = typename std::enable_if<
-                  (not std::is_lvalue_reference<U>::value ||
-                   std::is_const<typename std::remove_reference<U>::type>::value) &&
-                  (std::is_move_constructible<Stored>::value ||
-                   std::is_copy_constructible<Stored>::value)>::type>
+                  GeneratorStoredSlot<Stored, U>::needed>::type>
     StoredYieldAwaiter yield_value(Stored&& value) {
-        using Source = typename std::conditional<std::is_move_constructible<Stored>::value,
+        using Source = typename std::conditional<CanMoveConstruct<Stored>::value,
                                                  Stored&&, Stored const&>::type;
         return store(static_cast<Source>(value));
     }
@@ -216,7 +499,7 @@ template <class Ref, class V> struct GeneratorPromise {
     template <class U = yielded,
               class = typename std::enable_if<
                   std::is_rvalue_reference<U>::value &&
-                  std::is_constructible<Stored, Stored const&>::value>::type>
+                  GeneratorStoredSlot<Stored, U>::copyable>::type>
     StoredYieldAwaiter yield_value(Stored const& value) {
         return store(value);
     }
@@ -226,8 +509,7 @@ template <class Ref, class V> struct GeneratorPromise {
     template <class U = yielded,
               class = typename std::enable_if<
                   std::is_lvalue_reference<U>::value &&
-                  std::is_const<typename std::remove_reference<U>::type>::value &&
-                  std::is_constructible<Stored, Stored const&>::value>::type>
+                  GeneratorStoredSlot<Stored, U>::copyable>::type>
     StoredYieldAwaiter yield_value(Stored const&& value) {
         return store(static_cast<Stored const&>(value));
     }
@@ -239,7 +521,7 @@ template <class Ref, class V> struct GeneratorPromise {
               class = typename std::enable_if<
                   std::is_lvalue_reference<U>::value &&
                   std::is_const<typename std::remove_reference<U>::type>::value &&
-                  not std::is_constructible<Stored, Stored const&>::value>::type,
+                  not GeneratorStoredSlot<Stored, U>::copyable>::type,
               class = void>
     void yield_value(Stored const&& value) = delete;
 
@@ -273,10 +555,26 @@ template <class Ref, class V> struct GeneratorPromise {
         }
     };
 
-    // 右值的同型生成器直接接管；其他任何范围（含左值生成器）包成一个新的同型生成器。
-    template <class Range> NestedAwaiter yield_value(ElementsOf<Range> elements) {
-        return NestedAwaiter{toGenerator(std::forward<Range>(elements.range),
-                                         std::is_same<Range, Generator<Ref, V>>{})};
+    // 右值的同型生成器直接接管；其他任何范围（含左值生成器、右值内置数组与 CopyOnly 右值
+    // 范围）包成一个新的同型生成器。
+    template <class Range> NestedAwaiter yield_value(ElementsOf<Range>&& elements) {
+        return NestedAwaiter{
+            toGenerator(std::forward<Range>(elements.range),
+                        typename SelectElementsKind<Range, Ref, V>::type{})};
+    }
+
+    template <class Range,
+              class = typename std::enable_if<std::is_constructible<
+                  ElementsOf<Range>, ElementsOf<Range>&>::value>::type>
+    NestedAwaiter yield_value(ElementsOf<Range>& elements) {
+        return yield_value(ElementsOf<Range>{elements});
+    }
+
+    template <class Range,
+              class = typename std::enable_if<std::is_constructible<
+                  ElementsOf<Range>, ElementsOf<Range> const&>::value>::type>
+    NestedAwaiter yield_value(ElementsOf<Range> const& elements) {
+        return yield_value(ElementsOf<Range>{elements});
     }
 
     // 生成器体内逃出的异常在 begin() / ++ 处抛给消费者。禁用异常的构建里生成器不会
@@ -306,7 +604,7 @@ template <class Ref, class V> struct GeneratorPromise {
                                                                alignof(void*),
                   "GeneratorPromise must have the same layout with and without "
                   "exceptions");
-    ResultStorage<Stored> stored;
+    typename GeneratorStoredSlot<Stored, yielded>::type stored;
 
   private:
     template <class Value> StoredYieldAwaiter store(Value&& value) {
@@ -316,12 +614,31 @@ template <class Ref, class V> struct GeneratorPromise {
     }
 
     template <class Range>
-    static Generator<Ref, V> toGenerator(Range&& range, std::true_type) noexcept {
+    static Generator<Ref, V>
+    toGenerator(Range&& range,
+                std::integral_constant<ElementsKind, ElementsKind::lvalueBorrow>);
+
+    template <class Range>
+    static Generator<Ref, V>
+    toGenerator(Range&& range,
+                std::integral_constant<ElementsKind, ElementsKind::sameGenerator>) noexcept {
         return std::move(range);
     }
 
+    template <class T, std::size_t N>
+    static Generator<Ref, V>
+    toGenerator(T (&&array)[N],
+                std::integral_constant<ElementsKind, ElementsKind::rvalueArray>);
+
     template <class Range>
-    static Generator<Ref, V> toGenerator(Range&& range, std::false_type);
+    static Generator<Ref, V>
+    toGenerator(Range&& range,
+                std::integral_constant<ElementsKind, ElementsKind::copyOnlyRvalue>);
+
+    template <class Range>
+    static Generator<Ref, V>
+    toGenerator(Range&& range,
+                std::integral_constant<ElementsKind, ElementsKind::rvalueOwned>);
 };
 
 // 生成器体内禁止 co_await，槽里只会出现这四种 awaiter，最大的是持有嵌套生成器的
@@ -340,9 +657,19 @@ struct AwaitStorageSize<GeneratorPromise<Ref, V>>
 
 } // namespace detail
 
-// std::ranges::elements_of 的 C++14 拼写（函数：没有 CTAD）。左值范围按引用持有。
-template <class Range> detail::ElementsOf<Range> elements_of(Range&& range) {
-    return detail::ElementsOf<Range>{std::forward<Range>(range)};
+// std::ranges::elements_of 的 C++14 拼写（函数：没有 CTAD）。左值范围按引用持有，右值
+// 范围由包装对象按值拥有（即使跨分号暂存再交给生成器也不会悬垂）。
+template <class Range,
+          class = typename std::enable_if<std::is_lvalue_reference<Range>::value ||
+                                          not std::is_array<Range>::value>::type>
+detail::ElementsOf<Range> elements_of(Range&& range) {
+    return detail::ElementsOfBuilder<Range>::make(range);
+}
+
+template <class T, std::size_t N>
+detail::ElementsOf<detail::OwnedArray<T, N>> elements_of(T (&&array)[N]) {
+    return detail::ElementsOf<detail::OwnedArray<T, N>>(
+        detail::makeOwnedArray<T, N>(std::move(array), std::make_index_sequence<N>{}));
 }
 
 template <class Ref, class V> struct Generator {
@@ -501,14 +828,20 @@ Generator<Ref, V> GeneratorPromise<Ref, V>::get_return_object() noexcept {
 template <class Ref, class V, class Range>
 auto rangeGenerator(Range range)
     CO2_BEG((Generator<Ref, V>), (range),
-            ::co2::detail::LateInit<typename std::decay<
-                decltype(::co2::detail::range_access::rangeBegin(range))>::type>
+            ::co2::detail::LateInit<typename std::decay<decltype(
+                ::co2::detail::range_access::rangeBegin(
+                    ::co2::detail::unwrapRange(range)))>::type>
                 first;
-            ::co2::detail::LateInit<typename std::decay<
-                decltype(::co2::detail::range_access::rangeEnd(range))>::type>
+            ::co2::detail::LateInit<typename std::decay<decltype(
+                ::co2::detail::range_access::rangeEnd(
+                    ::co2::detail::unwrapRange(range)))>::type>
                 last;) {
-    first.emplaceFrom([&] { return ::co2::detail::range_access::rangeBegin(range); });
-    last.emplaceFrom([&] { return ::co2::detail::range_access::rangeEnd(range); });
+    first.emplaceFrom([&] {
+        return ::co2::detail::range_access::rangeBegin(::co2::detail::unwrapRange(range));
+    });
+    last.emplaceFrom([&] {
+        return ::co2::detail::range_access::rangeEnd(::co2::detail::unwrapRange(range));
+    });
     for (; first.get() != last.get(); ++first.get()) {
         CO2_YIELD(*first.get());
     }
@@ -517,9 +850,41 @@ CO2_END
 
 template <class Ref, class V>
 template <class Range>
-Generator<Ref, V> GeneratorPromise<Ref, V>::toGenerator(Range&& range,
-                                                        std::false_type) {
-    return ::co2::detail::rangeGenerator<Ref, V, Range>(std::forward<Range>(range));
+Generator<Ref, V> GeneratorPromise<Ref, V>::toGenerator(
+    Range&& range,
+    std::integral_constant<ElementsKind, ElementsKind::lvalueBorrow>) {
+    return ::co2::detail::rangeGenerator<Ref, V, Range>(range);
+}
+
+template <class Ref, class V>
+template <class T, std::size_t N>
+Generator<Ref, V> GeneratorPromise<Ref, V>::toGenerator(
+    T (&&array)[N],
+    std::integral_constant<ElementsKind, ElementsKind::rvalueArray>) {
+    return ::co2::detail::rangeGenerator<Ref, V, OwnedArray<T, N>>(
+        ::co2::detail::makeOwnedArray<T, N>(std::move(array),
+                                            std::make_index_sequence<N>{}));
+}
+
+template <class Ref, class V>
+template <class Range>
+Generator<Ref, V> GeneratorPromise<Ref, V>::toGenerator(
+    Range&& range,
+    std::integral_constant<ElementsKind, ElementsKind::copyOnlyRvalue>) {
+    using RawRange = typename std::remove_reference<Range>::type;
+    using Plain = typename std::remove_cv<RawRange>::type;
+    return ::co2::detail::rangeGenerator<Ref, V, OwnedRange<RawRange>>(
+        OwnedRange<RawRange>(static_cast<Plain const&>(range)));
+}
+
+template <class Ref, class V>
+template <class Range>
+Generator<Ref, V> GeneratorPromise<Ref, V>::toGenerator(
+    Range&& range,
+    std::integral_constant<ElementsKind, ElementsKind::rvalueOwned>) {
+    using RawRange = typename std::remove_reference<Range>::type;
+    return ::co2::detail::rangeGenerator<Ref, V, OwnedRange<RawRange>>(
+        OwnedRange<RawRange>(std::forward<Range>(range)));
 }
 
 } // namespace detail

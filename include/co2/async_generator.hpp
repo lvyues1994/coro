@@ -9,6 +9,7 @@
 #include "co2/coroutine.hpp"
 #include "co2/detail/result_storage.hpp"
 #include "co2/detail/uninitialized.hpp"
+#include "co2/detail/value_traits.hpp"
 #include "co2/env.hpp"
 #include "co2/error.hpp"
 #include "co2/just.hpp"
@@ -86,10 +87,10 @@ template <class T> struct AsyncGeneratorPromise {
 
     template <class U = T,
               class = typename std::enable_if<
-                  std::is_move_constructible<U>::value ||
+                  CanMoveConstruct<U>::value ||
                   std::is_copy_constructible<U>::value>::type>
     YieldAwaiter yield_value(T&& value) {
-        using Source = typename std::conditional<std::is_move_constructible<U>::value,
+        using Source = typename std::conditional<CanMoveConstruct<U>::value,
                                                  U&&, U const&>::type;
         stored.emplace(static_cast<Source>(value));
         return {};

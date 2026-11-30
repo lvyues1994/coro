@@ -18,9 +18,7 @@ struct Completion {
     static Completion stopped() noexcept { return Completion{Kind::stopped}; }
 
     static Completion error(Error failure) noexcept {
-        auto completion = Completion{Kind::error};
-        ::new (static_cast<void*>(&completion.failure)) Error{std::move(failure)};
-        return completion;
+        return Completion{ErrorTag{}, std::move(failure)};
     }
 
     Completion(Completion const& other) noexcept : kind{other.kind} {
@@ -61,9 +59,13 @@ struct Completion {
     }
 
   private:
+    struct ErrorTag {};
     enum class Kind : unsigned char { value, stopped, error };
 
     explicit Completion(Kind const kind_) noexcept : kind{kind_} {}
+
+    Completion(ErrorTag, Error&& failure_) noexcept
+        : kind{Kind::error}, failure{std::move(failure_)} {}
 
     Kind kind;
     union {

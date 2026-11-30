@@ -51,6 +51,35 @@ void assignDerivedWhenIncomplete(co2::optional<CrossTuBaseOwner>& owner,
 void assignDerivedWhenComplete(co2::optional<CrossTuBaseOwner>& owner,
                                CrossTuDerivedChild const& child);
 
+// 跨翻译单元分配失败返回不完整来源引用 S&：协程所在 TU 仅见 S 的前置声明，另一 TU 定义 S。
+struct CrossTuIncompleteFailureSource;
+
+struct MovableFromIncompleteFailureReturn {
+    int value{};
+    explicit MovableFromIncompleteFailureReturn(int const v) noexcept : value{v} {}
+    MovableFromIncompleteFailureReturn(CrossTuIncompleteFailureSource& src) noexcept;
+    MovableFromIncompleteFailureReturn(MovableFromIncompleteFailureReturn&&) noexcept =
+        default;
+    MovableFromIncompleteFailureReturn(MovableFromIncompleteFailureReturn const&) =
+        default;
+
+    struct promise_type {
+        static void* operator new(std::size_t) noexcept { return nullptr; }
+        static void operator delete(void*) noexcept {}
+        static CrossTuIncompleteFailureSource&
+        get_return_object_on_allocation_failure() noexcept;
+        MovableFromIncompleteFailureReturn get_return_object() noexcept {
+            return MovableFromIncompleteFailureReturn{0};
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+MovableFromIncompleteFailureReturn failsWithIncompleteHookInOtherTu();
+
 } // namespace explicit_inst_test
 
 extern template struct co2::Result<int>;
@@ -62,4 +91,7 @@ extern template struct co2::optional<std::string>;
 extern template struct co2::optional<std::unique_ptr<int>>;
 extern template struct co2::Task<int>;
 extern template struct co2::Generator<int>;
+extern template struct co2::Generator<int (&)[3], int*>;
+extern template struct co2::Generator<explicit_inst_test::CrossTuUnrelatedSource&,
+                                      explicit_inst_test::CrossTuUnrelatedSource*>;
 extern template struct co2::AsyncGenerator<int>;

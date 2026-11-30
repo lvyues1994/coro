@@ -105,6 +105,10 @@ auto parent() CO2_BEG(co2::Task<int>, (), co2::Task<int> kept; int a{}; int b{};
 CO2_END
 ```
 
+`CO2_RETURN(e)` 以 `e` 直接初始化结果，与 `std::execution::task` 的 `return_value` 相同：
+不要求 `e` 能隐式转换成 `T`，`explicit` 构造函数同样可用——`Task<std::unique_ptr<int>>`
+里可以写 `CO2_RETURN(new int{1})`。花括号列表可以直接写：`CO2_RETURN({1, 2})`。
+
 `Task` 的析构销毁帧。**已启动、未完成**的 Task 挂起在某个操作上，销毁它是契约违规；
 未启动或已完成的可随时销毁。
 
@@ -330,7 +334,7 @@ awaiter），在一个临时 Task 里等待它：
 
 - 结果类型是 `await_resume()` 返回类型 decay 之后的类型：返回 `T const&` 的 awaiter
   得到 `co2::optional<T>`（值的副本）。
-- 右值 awaitable 被移进临时 Task；**左值 awaitable 按引用等待，等待的是它本身，不是
+- 右值 awaitable 被移进临时 Task（C++17 起若右值 awaitable 自身不可移动则原地借用）；**左值 awaitable 按引用等待，等待的是它本身，不是
   副本**。所以 `co2::syncWait(handle)` 对 move-only 的 `JoinHandle` 也能用，等待之后
   `handle` 的结果已被取走，与 `co_await handle` 相同。一次性的 awaitable 等待一次之后
   不能再等待（这一点与 `std::execution::sync_wait` 转发参数的语义一致）。在这之前的
@@ -383,6 +387,9 @@ CO2_AWAIT_SET(all, co2::whenAll(std::move(tasks)));          // std::vector<Task
 有出错的，以时间上第一个错误完成；否则有已停止的，以已停止完成。父的 `stop_token` 转发
 给每个子 Task。子 Task 在等待者的线程上依次内联启动，要并行就让它们各自
 `scheduleOn(pool)`。
+
+`std::vector<Task<T>>` 的形式要求 `T` 可移动构造，这是 `std::vector<T>` 增长时自身的
+要求；删除了移动构造、只能复制的结果类型用变长参数的形式，它给出 tuple。
 
 ### `fromCallback`
 
@@ -571,7 +578,7 @@ ctest --preset debug-gcc`）、`release-bench`（性能基准）。
 
 `-DCO2_TEST_NO_EXCEPTIONS=ON`（或 `no-exceptions` 这个 Preset）给全部测试加上
 `-fno-exceptions -fno-rtti`：依赖 `throw` / `catch` 的用例不参加，差分测试不构建，另外
-多出三个"错误无处可抛"的契约违规测试。CI 在 GCC 与 Clang 上各以 Debug、Release 跑
+多出五个"错误无处可抛"的契约违规测试。CI 在 GCC 与 Clang 上各以 Debug、Release 跑
 一遍。这个选项只为 GCC 与 Clang 准备。
 
 作为子项目使用时链接仅含头文件的 CMake target：

@@ -6,6 +6,7 @@
 // 暴露；再以 -O0 编一份，引用绑定到只声明不定义的静态常量这类 ODR 使用，开了优化会被
 // 内联掉，只有 -O0 才在链接时报出来。
 
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
@@ -13,10 +14,14 @@
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <type_traits>
+#include <unordered_set>
+#include <vector>
 
 #include "co2/as_result.hpp"
 #include "co2/async_generator.hpp"
@@ -29,8 +34,10 @@
 #include "co2/dsl.hpp"
 #include "co2/error.hpp"
 #include "co2/generator.hpp"
+#include "co2/manual_executor.hpp"
 #include "co2/optional.hpp"
 #include "co2/result.hpp"
+#include "co2/spawn.hpp"
 #include "co2/stop_token.hpp"
 #include "co2/sync_wait.hpp"
 #include "co2/task.hpp"
@@ -1703,17 +1710,15 @@ auto consumesCopyOnlyAsyncGen()
 }
 CO2_END
 
-#if CO2_CPLUSPLUS >= 201703L
 auto awaitsCopyOnlyTask()
     CO2_BEG(co2::Task<int>, (), co2::detail::ResultStorage<CopyOnlyValue> result;
             co2::optional<co2::Result<CopyOnlyValue>> wrapped;) {
     CO2_AWAIT_SET(result, copyOnlyTask());
     CO2_AWAIT_SET(wrapped, co2::asResult(copyOnlyTask()));
     CHECK(wrapped.has_value() and wrapped->hasValue());
-    CO2_RETURN(result.get().number + wrapped->value().number);
+    CO2_RETURN(result.take().number + wrapped->value().number);
 }
 CO2_END
-#endif
 
 void copyOnlyResultsReachTheirConsumers() {
     CHECK(co2::syncWait(copyOnlyTask())->number == 65);
@@ -1750,16 +1755,17 @@ void copyOnlyResultsReachTheirConsumers() {
     result.emplace(1);
     result = CopyOnlyValue{23};
     result = std::move(result.get());
-    CHECK(result.get().number == 23);
+    CHECK(result.take().number == 23);
+    CHECK(not result.hasValue());
 
-#if CO2_CPLUSPLUS >= 201703L
     CopyOnlyValueAwaiter borrowed;
     CHECK(co2::syncWait(borrowed)->number == 64);
+    CHECK(co2::syncWait(co2::unstoppable(CopyOnlyValueAwaiter{}))->number == 64);
+    CHECK(co2::syncWait(co2::unstoppable(borrowed))->number == 64);
     CHECK(co2::syncWait(awaitsCopyOnlyTask()) == 130);
     auto const callback = co2::syncWait(co2::fromCallback<CopyOnlyValue>(
         [](co2::Continuation<CopyOnlyValue> done) { done(66); }));
     CHECK(callback->number == 66);
-#endif
 }
 
 // ---- F5：Result<std::initializer_list<int>> 不对外暴露 std::reference_wrapper 构造 ----
@@ -2336,7 +2342,10 @@ struct DualConversionPromise {
 };
 
 int const globalArrayForRamp[3]{11, 22, 33};
-int sampleRampFunction(int const x) noexcept { return x + 5; }
+int sampleRampFunction(int const x) { return x + 5; }
+#if CO2_CPLUSPLUS >= 201703L
+int sampleNoexceptRampFunction(int const x) noexcept { return x + 6; }
+#endif
 
 struct ArrayDecayReturn {
     int const* ptr;
@@ -2353,10 +2362,10 @@ struct ArrayDecayReturn {
 };
 
 struct FunctionDecayReturn {
-    int (*fn)(int) noexcept;
-    FunctionDecayReturn(int (*const f)(int) noexcept) noexcept : fn{f} {}
+    int (*fn)(int);
+    FunctionDecayReturn(int (*const f)(int)) noexcept : fn{f} {}
     struct promise_type {
-        int (&get_return_object() noexcept)(int) noexcept { return sampleRampFunction; }
+        int (&get_return_object() noexcept)(int) { return sampleRampFunction; }
         co2::suspend_never initial_suspend() const noexcept { return {}; }
         co2::suspend_never final_suspend() const noexcept { return {}; }
         void return_void() const noexcept {}
@@ -2365,6 +2374,24 @@ struct FunctionDecayReturn {
 #endif
     };
 };
+
+#if CO2_CPLUSPLUS >= 201703L
+struct NoexceptFunctionDecayReturn {
+    int (*fn)(int) noexcept;
+    NoexceptFunctionDecayReturn(int (*const f)(int) noexcept) noexcept : fn{f} {}
+    struct promise_type {
+        int (&get_return_object() noexcept)(int) noexcept {
+            return sampleNoexceptRampFunction;
+        }
+        co2::suspend_never initial_suspend() const noexcept { return {}; }
+        co2::suspend_never final_suspend() const noexcept { return {}; }
+        void return_void() const noexcept {}
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() const noexcept {}
+#endif
+    };
+};
+#endif
 
 struct MutableOnlySource {
     int value{71};
@@ -2473,6 +2500,10 @@ auto returnsDecayedFunction() CO2_BEG(FunctionDecayReturn, ()) { CO2_RETURN(); }
 CO2_END
 
 #if CO2_CPLUSPLUS >= 201703L
+auto returnsDecayedNoexceptFunction() CO2_BEG(NoexceptFunctionDecayReturn, ()) {
+    CO2_RETURN();
+}
+CO2_END
 auto returnsFromMutableSource() CO2_BEG(FromMutableOnlySource, ()) { CO2_RETURN(); }
 CO2_END
 #endif
@@ -2626,6 +2657,9 @@ void protocolHardeningHolds() {
           &secondTarget);
     CHECK(returnsDecayedArray().ptr == globalArrayForRamp);
     CHECK(returnsDecayedFunction().fn(37) == 42);
+#if CO2_CPLUSPLUS >= 201703L
+    CHECK(returnsDecayedNoexceptFunction().fn(36) == 42);
+#endif
     using Constructor = FromConstRampSource::Constructor;
     CHECK(returnsFromConstSource<FromConstRampSource>().chosen == Constructor::constLvalue);
     CHECK(returnsFromConstSource<FromConstRampSourceWithoutMove>().chosen ==
@@ -2664,6 +2698,2049 @@ void protocolHardeningHolds() {
 #endif
 }
 
+// ---- 左值 asResult(Task) 直读、optional::value_or、空可调用判别、右值引用形参
+//      decltype、const 句柄 await_suspend 与数组/不完整类型引用生成器 ----
+
+struct CopyOnlyFromInt {
+    int number;
+    CopyOnlyFromInt(int const n) noexcept : number{n} {}
+    CopyOnlyFromInt(CopyOnlyFromInt const&) noexcept = default;
+    CopyOnlyFromInt(CopyOnlyFromInt&&) = delete;
+    CopyOnlyFromInt& operator=(CopyOnlyFromInt const&) = delete;
+};
+
+void freeCallbackInitiate(co2::Continuation<int> done) { done(19); }
+int freeFunctionTarget(int const x) noexcept { return x + 3; }
+
+struct FalseBoolFunctor {
+    int number;
+    explicit operator bool() const noexcept { return false; }
+    int operator()(int const x) const noexcept { return number + x; }
+    void operator()(co2::Continuation<int> done) const { done(number); }
+};
+
+struct ConstHandleSelfAwaiter {
+    int value;
+    bool await_ready() const noexcept { return false; }
+    co2::coroutine_handle<> const
+    await_suspend(co2::coroutine_handle<> const h) const noexcept {
+        return h;
+    }
+    int await_resume() const noexcept { return value; }
+};
+
+struct TypedConstHandleSelfAwaiter {
+    int value;
+    bool await_ready() const noexcept { return false; }
+    template <class Promise>
+    co2::coroutine_handle<Promise> const
+    await_suspend(co2::coroutine_handle<Promise> const h) const noexcept {
+        return h;
+    }
+    int await_resume() const noexcept { return value; }
+};
+
+static_assert(
+    co2::detail::IsValidSuspendResult<co2::coroutine_handle<> const>::value,
+    "const coroutine_handle<> must be accepted as an await_suspend return type");
+static_assert(not co2::detail::IsValidSuspendResult<void const>::value,
+              "const void must remain rejected as an await_suspend return type");
+static_assert(not co2::detail::IsValidSuspendResult<bool&>::value,
+              "bool& must remain rejected as an await_suspend return type");
+static_assert(
+    not co2::detail::IsValidSuspendResult<co2::coroutine_handle<>&>::value,
+    "coroutine_handle<>& must remain rejected as an await_suspend return type");
+static_assert(
+    not co2::detail::IsValidSuspendResult<co2::coroutine_handle<> volatile>::value,
+    "volatile coroutine_handle<> must remain rejected as an await_suspend return type");
+
+auto awaitsConstHandleAwaiters()
+    CO2_BEG(co2::Task<int>, (), int a{}; int b{};
+            co2::optional<co2::Result<int>> wrapped;) {
+    CO2_AWAIT_SET(a, ConstHandleSelfAwaiter{10});
+    CO2_AWAIT_SET(b, TypedConstHandleSelfAwaiter{20});
+    CO2_AWAIT_SET(wrapped, co2::asResult(ConstHandleSelfAwaiter{12}));
+    CO2_RETURN(a + b + wrapped->value());
+}
+CO2_END
+
+int inspectRvalueParamCategory(std::unique_ptr<int>&) noexcept { return 1; }
+int inspectRvalueParamCategory(std::unique_ptr<int>&&) noexcept { return 2; }
+
+#define rrefMacroParam(a, b) ((a) + (b))
+auto forwardsRvalueRefParam(std::unique_ptr<int>&& rrefMacroParam, int& seenBeforeMove)
+    CO2_BEG(co2::Task<int>, (rrefMacroParam, seenBeforeMove)) {
+    static_assert(
+        std::is_same<decltype(rrefMacroParam), std::unique_ptr<int>&&>::value,
+        "decltype(rrefParam) inside coroutine body must stay T&&");
+    static_assert(
+        std::is_same<decltype((rrefMacroParam)), std::unique_ptr<int>&>::value,
+        "parenthesized rvalue-ref parameter expression must remain T&");
+    seenBeforeMove = inspectRvalueParamCategory(rrefMacroParam) * 10 +
+                     inspectRvalueParamCategory(
+                         std::forward<decltype(rrefMacroParam)>(rrefMacroParam));
+    CO2_AWAIT(co2::suspend_never{});
+    {
+        std::unique_ptr<int> movedSink{
+            std::forward<decltype(rrefMacroParam)>(rrefMacroParam)};
+        CO2_RETURN(*movedSink);
+    }
+}
+CO2_END
+#undef rrefMacroParam
+
+auto yieldsArrayRef(int (&arr)[3]) CO2_BEG((co2::Generator<int (&)[3], int*>), (arr)) {
+    CO2_YIELD(arr);
+}
+CO2_END
+
+auto yieldsConstArrayRef(int const (&arr)[3])
+    CO2_BEG((co2::Generator<int const (&)[3], int const*>), (arr)) {
+    CO2_YIELD(arr);
+}
+CO2_END
+
+struct ForwardDeclaredGenNode;
+auto yieldsIncompleteRef(ForwardDeclaredGenNode& node)
+    CO2_BEG((co2::Generator<ForwardDeclaredGenNode&, ForwardDeclaredGenNode*>), (node)) {
+    CO2_YIELD(node);
+}
+CO2_END
+
+struct ForwardDeclaredGenNode {
+    int id;
+};
+
+void reviewRoundFiveGuardsHold() {
+    // 左值与右值引用 Task<CopyOnlyValue> 走 syncWait(asResult(...)) 快速路径；右值引用包装与
+    // operator_co_await() && 一致地搬空原 Task 并在返回前释放其帧。
+    auto lvalueCopyOnly = copyOnlyTask();
+    auto const lvalueAsResult = co2::syncWait(co2::asResult(lvalueCopyOnly));
+    CHECK(static_cast<bool>(lvalueCopyOnly));
+    CHECK(lvalueAsResult.has_value() and lvalueAsResult->hasValue() and
+          lvalueAsResult->value().number == 65);
+
+    auto lvalueCopyOnly2 = copyOnlyTask();
+    auto namedWrapper = co2::asResult(lvalueCopyOnly2);
+    CHECK(co2::syncWait(std::move(namedWrapper))->value().number == 65);
+
+    auto rvalueRefTask = copyOnlyTask();
+    co2::AsResult<co2::Task<CopyOnlyValue>&&> rrefWrapper{std::move(rvalueRefTask)};
+    CHECK(co2::syncWait(std::move(rrefWrapper))->value().number == 65);
+    CHECK(not static_cast<bool>(rvalueRefTask));
+
+    // optional::value_or 支持 CopyOnly（含 C++14 -fno-elide-constructors 与异型转换）、
+    // 敏感左值与 {} 默认模板实参。
+    CopyOnlyValue const fallbackCopy{99};
+    CHECK(co2::syncWait(copyOnlyTask()).value_or(fallbackCopy).number == 65);
+    co2::optional<CopyOnlyValue> emptyCopyOpt;
+    CHECK(emptyCopyOpt.value_or(fallbackCopy).number == 99);
+    CHECK(std::move(emptyCopyOpt).value_or(fallbackCopy).number == 99);
+
+    co2::optional<CopyOnlyFromInt> emptyCopyFromInt;
+    CHECK(emptyCopyFromInt.value_or(42).number == 42);
+    CHECK(std::move(emptyCopyFromInt).value_or(42).number == 42);
+
+    co2::optional<LvalueSensitiveCopyOnly> emptySensitive;
+    LvalueSensitiveCopyOnly mutableFallback{0};
+    LvalueSensitiveCopyOnly const constFallback{0};
+    CHECK(emptySensitive.value_or(mutableFallback).kind == 1);
+    CHECK(emptySensitive.value_or(std::move(constFallback)).kind == 4);
+
+    co2::optional<std::pair<int, int>> pairOpt;
+    auto const fallbackPair = pairOpt.value_or({7, 8});
+    CHECK(fallbackPair.first == 7 and fallbackPair.second == 8);
+    CHECK(pairOpt.value_or({}).first == 0);
+
+    // MoveOnlyFunction 识别空函数指针、空成员指针、空 std::function / std::move_only_function
+    // 与空 MoveOnlyFunction，但不误判原始函数引用或带 operator bool() -> false 的普通仿函数。
+    int (*nullFnPtr)(int) = nullptr;
+    co2::detail::MoveOnlyFunction<int(int)> fromNullPtr{nullFnPtr};
+    CHECK(not static_cast<bool>(fromNullPtr));
+
+    int (FalseBoolFunctor::*nullMemPtr)(int) const = nullptr;
+    static_assert(co2::detail::IsNullableCallable<decltype(nullMemPtr)>::value,
+                  "member pointers must be recognized as nullable callables");
+    CHECK(co2::detail::isEmptyCallable(nullMemPtr));
+
+    std::function<int(int)> emptyStdFn;
+    co2::detail::MoveOnlyFunction<int(int)> fromEmptyStdFn{emptyStdFn};
+    CHECK(not static_cast<bool>(fromEmptyStdFn));
+
+#if defined(__cpp_lib_move_only_function) && __cpp_lib_move_only_function >= 202110L
+    std::move_only_function<int(int)> emptyStdMof;
+    co2::detail::MoveOnlyFunction<int(int)> fromEmptyStdMof{std::move(emptyStdMof)};
+    CHECK(not static_cast<bool>(fromEmptyStdMof));
+#endif
+
+    co2::detail::MoveOnlyFunction<int(int)> emptyMof;
+    co2::detail::MoveOnlyFunction<long(int)> fromEmptyMof{std::move(emptyMof)};
+    CHECK(not static_cast<bool>(fromEmptyMof));
+
+    co2::detail::MoveOnlyFunction<int(int)> fromRawFn{freeFunctionTarget};
+    CHECK(static_cast<bool>(fromRawFn) and fromRawFn(4) == 7);
+
+    co2::detail::MoveOnlyFunction<int(int)> fromFalseBool{FalseBoolFunctor{30}};
+    CHECK(static_cast<bool>(fromFalseBool) and fromFalseBool(12) == 42);
+    CHECK(co2::syncWait(co2::fromCallback<int>(freeCallbackInitiate)) == 19);
+    CHECK(co2::syncWait(co2::fromCallback<int>(FalseBoolFunctor{27})) == 27);
+
+    // CallbackAwaitable 的错误与已停止完成同样只可消费一次。
+    {
+        auto stoppedCb = co2::fromCallback<int>(
+            [](co2::Continuation<int> done) { done.setStopped(); });
+        CHECK(not stoppedCb.await_suspend(co2::coroutine_handle<>{}));
+        CHECK(stoppedCb.await_completion().isStopped());
+        CHECK(stoppedCb.await_completion().isValue());
+    }
+    {
+        auto codeCb = co2::fromCallback<int>([](co2::Continuation<int> done) {
+            done.setError(std::make_error_code(std::errc::invalid_argument));
+        });
+        CHECK(not codeCb.await_suspend(co2::coroutine_handle<>{}));
+        CHECK(codeCb.await_completion().hasError());
+        CHECK(codeCb.await_completion().isValue());
+    }
+#if CO2_HAS_EXCEPTIONS
+    {
+        auto excCb = co2::fromCallback<int>([](co2::Continuation<int> done) {
+            done.setException(std::make_exception_ptr(42));
+        });
+        CHECK(not excCb.await_suspend(co2::coroutine_handle<>{}));
+        CHECK(excCb.await_completion().hasError());
+        CHECK(excCb.await_completion().isValue());
+    }
+#endif
+
+    // 右值引用形参 decltype(x) 完美转发 + 返回 const 句柄的 await_suspend。
+    CHECK(co2::syncWait(awaitsConstHandleAwaiters()) == 42);
+    int seenCategory = 0;
+    auto sourcePtr = std::unique_ptr<int>{new int{73}};
+    auto const movedOut =
+        co2::syncWait(forwardsRvalueRefParam(std::move(sourcePtr), seenCategory));
+    CHECK(seenCategory == 12 and sourcePtr == nullptr and movedOut == 73);
+
+    // 数组引用生成器与前置声明不完整类型左值引用生成器。
+    int mutableArr[3]{4, 5, 6};
+    for (auto& arrRef : yieldsArrayRef(mutableArr)) arrRef[1] = 50;
+    CHECK(mutableArr[1] == 50);
+
+    int const constArr[3]{1, 2, 3};
+    int constSum = 0;
+    for (auto const& arrRef : yieldsConstArrayRef(constArr))
+        constSum += arrRef[0] + arrRef[2];
+    CHECK(constSum == 4);
+
+    ForwardDeclaredGenNode node{88};
+    for (auto& ref : yieldsIncompleteRef(node)) ref.id = 91;
+    CHECK(node.id == 91);
+}
+
+// ---- 第三轮对抗性复审护栏（A1–A6） ----
+
+struct CopyOnlyReturnBoxC14 {
+    int number;
+    explicit CopyOnlyReturnBoxC14(int const n) noexcept : number{n} {}
+    CopyOnlyReturnBoxC14(CopyOnlyReturnBoxC14 const&) noexcept = default;
+    CopyOnlyReturnBoxC14(CopyOnlyReturnBoxC14&&) = delete;
+
+    struct promise_type {
+        CopyOnlyReturnBoxC14 get_return_object() noexcept {
+            CopyOnlyReturnBoxC14 const box{39};
+            return box;
+        }
+        co2::suspend_never initial_suspend() const noexcept { return {}; }
+        co2::suspend_never final_suspend() const noexcept { return {}; }
+        void return_void() const noexcept {}
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() const noexcept {}
+#endif
+    };
+};
+
+auto returnsCopyOnlyBoxInC14() CO2_BEG(CopyOnlyReturnBoxC14, ()) { CO2_RETURN(); }
+CO2_END
+
+auto awaitsSpawnedCopyOnly(co2::ManualExecutor& exec)
+    CO2_BEG(co2::Task<int>, (exec), co2::detail::ResultStorage<CopyOnlyValue> rval;
+            co2::detail::ResultStorage<CopyOnlyValue> lval;
+            co2::JoinHandle<CopyOnlyValue> handle;) {
+    CO2_AWAIT_SET(rval, co2::spawn(exec, copyOnlyTask()));
+    handle = co2::spawn(exec, copyOnlyTask());
+    CO2_AWAIT_SET(lval, handle);
+    CO2_RETURN(rval.take().number + lval.take().number);
+}
+CO2_END
+
+// A2：whenAll 取值求值顺序严格从左到右，且支持 CopyOnly 与最小化移动。
+std::vector<int>& whenAllExtractTrace() {
+    static std::vector<int> log;
+    return log;
+}
+
+struct WhenAllLoggedValue {
+    int id;
+    int movesBeforeThrow;
+    explicit WhenAllLoggedValue(int const id_,
+                                int const movesBeforeThrow_ = -1) noexcept
+        : id{id_}, movesBeforeThrow{movesBeforeThrow_} {}
+    WhenAllLoggedValue(WhenAllLoggedValue&& other)
+        : id{other.id}, movesBeforeThrow{other.movesBeforeThrow} {
+        whenAllExtractTrace().push_back(id);
+#if CO2_HAS_EXCEPTIONS
+        if (movesBeforeThrow == 0) throw id;
+        if (movesBeforeThrow > 0) --movesBeforeThrow;
+#endif
+    }
+    WhenAllLoggedValue(WhenAllLoggedValue const&) = delete;
+};
+
+auto makeLoggedTask(int id, int movesBeforeThrow = -1)
+    CO2_BEG(co2::Task<WhenAllLoggedValue>, (id, movesBeforeThrow)) {
+    CO2_RETURN(WhenAllLoggedValue{id, movesBeforeThrow});
+}
+CO2_END
+
+auto makeTracedVoidTask(int tag) CO2_BEG(co2::Task<void>, (tag)) {
+    static_cast<void>(tag);
+    CO2_RETURN();
+}
+CO2_END
+
+auto makeIntValueTask(int v) CO2_BEG(co2::Task<int>, (v)) { CO2_RETURN(v); }
+CO2_END
+
+// A3：TaskPromise::return_value 与 std::execution::task 相同（[task.promise]）：以实参直接
+// 初始化结果，不要求隐式转换，explicit 构造函数与 explicit 转换函数都参与。只有
+// Task<void> 没有 return_value。
+template <class Promise, class Arg, class = void>
+struct CanCallTaskReturnValue : std::false_type {};
+
+template <class Promise, class Arg>
+struct CanCallTaskReturnValue<
+    Promise, Arg,
+    decltype(static_cast<void>(std::declval<Promise&>().return_value(std::declval<Arg>())))>
+    : std::true_type {};
+
+static_assert(CanCallTaskReturnValue<co2::detail::TaskPromise<int>, short>::value,
+              "TaskPromise<int> must accept a short");
+static_assert(not CanCallTaskReturnValue<co2::detail::TaskPromise<void>, int>::value,
+              "TaskPromise<void> must not accept return_value");
+
+auto returnsVectorFromCount() CO2_BEG(co2::Task<std::vector<int>>, ()) {
+    CO2_RETURN(std::size_t{3}); // explicit vector(size_type)
+}
+CO2_END
+
+auto returnsUniquePtrFromRawPointer() CO2_BEG(co2::Task<std::unique_ptr<int>>, ()) {
+    CO2_RETURN(new int{41}); // explicit unique_ptr(pointer)
+}
+CO2_END
+
+auto returnsDurationFromCount() CO2_BEG(co2::Task<std::chrono::milliseconds>, ()) {
+    CO2_RETURN(5); // explicit duration(Rep const&)
+}
+CO2_END
+
+struct ExplicitFromInt {
+    int number;
+    explicit ExplicitFromInt(int const n) noexcept : number{n} {}
+};
+
+auto returnsExplicitFromInt() CO2_BEG(co2::Task<ExplicitFromInt>, ()) {
+    CO2_RETURN(43);
+}
+CO2_END
+
+auto returnsBoolFromUniquePtr(std::unique_ptr<int> const& pointer)
+    CO2_BEG(co2::Task<bool>, (pointer)) {
+    CO2_RETURN(pointer); // explicit operator bool
+}
+CO2_END
+
+void returnValueDirectInitialisesTheResult() {
+    CHECK(co2::syncWait(returnsVectorFromCount())->size() == 3U);
+    CHECK(**co2::syncWait(returnsUniquePtrFromRawPointer()) == 41);
+    CHECK(co2::syncWait(returnsDurationFromCount())->count() == 5);
+    CHECK(co2::syncWait(returnsExplicitFromInt())->number == 43);
+    auto const owned = std::unique_ptr<int>{new int{1}};
+    CHECK(*co2::syncWait(returnsBoolFromUniquePtr(owned)));
+    CHECK(not *co2::syncWait(returnsBoolFromUniquePtr(std::unique_ptr<int>{})));
+}
+
+// A4：coroutine_handle constexpr、关系运算符、Promise const 与 std::hash。
+static_assert(co2::coroutine_handle<>{} == nullptr, "constexpr == nullptr");
+static_assert(nullptr == co2::coroutine_handle<>{}, "constexpr nullptr ==");
+static_assert(not(co2::coroutine_handle<>{} != nullptr), "constexpr != nullptr");
+static_assert(not static_cast<bool>(co2::coroutine_handle<>{}), "constexpr operator bool");
+static_assert(co2::coroutine_handle<>::from_address(nullptr).address() == nullptr,
+              "constexpr from_address(nullptr)");
+static_assert(co2::coroutine_handle<int>::from_address(nullptr) == nullptr,
+              "constexpr typed from_address(nullptr)");
+static_assert(not(co2::coroutine_handle<>{} < co2::coroutine_handle<>{}), "constexpr <");
+static_assert(co2::coroutine_handle<>{} <= co2::coroutine_handle<>{}, "constexpr <=");
+static_assert(not(co2::coroutine_handle<>{} > co2::coroutine_handle<>{}), "constexpr >");
+static_assert(co2::coroutine_handle<>{} >= co2::coroutine_handle<>{}, "constexpr >=");
+static_assert(not co2::suspend_always{}.await_ready(), "constexpr suspend_always");
+static_assert(co2::suspend_never{}.await_ready(), "constexpr suspend_never");
+
+struct ConstPromiseInspectable {
+    struct promise_type {
+        int marker{123};
+        co2::stop_source stopSrc;
+        ConstPromiseInspectable get_return_object() noexcept {
+            return ConstPromiseInspectable{
+                co2::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        co2::suspend_always initial_suspend() const noexcept { return {}; }
+        co2::suspend_always final_suspend() const noexcept { return {}; }
+        void return_void() const noexcept {}
+        co2::stop_token get_stop_token() const noexcept { return stopSrc.get_token(); }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() const noexcept {}
+#endif
+    };
+    co2::coroutine_handle<promise_type> handle;
+    explicit ConstPromiseInspectable(co2::coroutine_handle<promise_type> const h) noexcept
+        : handle{h} {}
+    ConstPromiseInspectable(ConstPromiseInspectable&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    ConstPromiseInspectable(ConstPromiseInspectable const&) = delete;
+    ~ConstPromiseInspectable() {
+        if (handle) handle.destroy();
+    }
+};
+
+auto makesConstPromiseInspectable() CO2_BEG(ConstPromiseInspectable, ()) { CO2_RETURN(); }
+CO2_END
+
+// A5：elements_of 右值内置数组、CopyOnly 右值范围与同型 && 生成器接管。
+struct CopyOnlySmallRange {
+    int items[3];
+    explicit CopyOnlySmallRange(int const a, int const b, int const c) noexcept
+        : items{a, b, c} {}
+    CopyOnlySmallRange(CopyOnlySmallRange const&) noexcept = default;
+    CopyOnlySmallRange(CopyOnlySmallRange&&) = delete;
+    int const* begin() const noexcept { return items; }
+    int const* end() const noexcept { return items + 3; }
+};
+
+CopyOnlySmallRange const makeCopyOnlySmallRange() noexcept {
+    CopyOnlySmallRange const range{10, 20, 30};
+    return range;
+}
+
+auto yieldsFromRvalueArraysAndCopyOnlyRange()
+    CO2_BEG(co2::Generator<int>, (), int localArr[3]{1, 2, 3};) {
+    CO2_YIELD(co2::elements_of(std::move(localArr)));
+    CO2_YIELD(co2::elements_of(makeCopyOnlySmallRange()));
+}
+CO2_END
+
+auto yieldsMovedUniquePtrArray()
+    CO2_BEG(co2::Generator<std::unique_ptr<int>&>, (),
+            std::unique_ptr<int> ptrs[2];) {
+    ptrs[0].reset(new int{7});
+    ptrs[1].reset(new int{8});
+    CO2_YIELD(co2::elements_of(std::move(ptrs)));
+    CHECK(ptrs[0] == nullptr and ptrs[1] == nullptr);
+}
+CO2_END
+
+// A6：CO2_AWAIT_SET 三元左值优先级与删除移动构造的上下文布尔 await_ready()。
+struct CopyOnlyReadyFlag {
+    bool ready;
+    explicit CopyOnlyReadyFlag(bool const r) noexcept : ready{r} {}
+    CopyOnlyReadyFlag(CopyOnlyReadyFlag const&) noexcept = default;
+    CopyOnlyReadyFlag(CopyOnlyReadyFlag&&) = delete;
+    explicit operator bool() const noexcept { return ready; }
+};
+
+struct ContextualBoolAwaiter {
+    int val;
+    CopyOnlyReadyFlag await_ready() const noexcept {
+        CopyOnlyReadyFlag const flag{true};
+        return flag;
+    }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return val; }
+};
+
+#if CO2_CPLUSPLUS >= 201703L
+struct ImmovableReadyFlag {
+    bool ready;
+    explicit ImmovableReadyFlag(bool const r) noexcept : ready{r} {}
+    ImmovableReadyFlag(ImmovableReadyFlag&&) = delete;
+    ImmovableReadyFlag(ImmovableReadyFlag const&) = delete;
+    explicit operator bool() const noexcept { return ready; }
+};
+
+struct ImmovableFlagAwaiter {
+    int val;
+    ImmovableReadyFlag await_ready() const noexcept { return ImmovableReadyFlag{true}; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return val; }
+};
+#endif
+
+auto awaitsTernaryTargetsAndContextualBool(bool pickFirst)
+    CO2_BEG(co2::Task<int>, (pickFirst), int first{1}; int second{2};
+            ContextualBoolAwaiter lval{15};
+            co2::optional<co2::Result<int>> wrapped;) {
+    CO2_AWAIT_SET(pickFirst ? first : second, ContextualBoolAwaiter{10});
+    CO2_AWAIT_AS_SET(not pickFirst ? first : second, ContextualBoolAwaiter&, lval);
+    CO2_AWAIT_SET(wrapped, co2::asResult(co2::unstoppable(lval)));
+    CHECK(wrapped.has_value() and wrapped->hasValue());
+    CO2_RETURN(first * 100 + second + wrapped->value());
+}
+CO2_END
+
+void adversarialRoundThreeGuardsHold() {
+    // A1：C++14 CopyOnly 自定义返回类型与 spawn / JoinHandle 等待。
+    CHECK(returnsCopyOnlyBoxInC14().number == 39);
+    {
+        co2::ManualExecutor exec;
+        auto joined = co2::spawn(exec, awaitsSpawnedCopyOnly(exec));
+        exec.run();
+        CHECK(joined.join() == 130);
+    }
+
+    // A3：CO2_RETURN 直接初始化结果。
+    returnValueDirectInitialisesTheResult();
+
+    // A2：whenAll 取值严格从左到右 + CopyOnly tuple。
+    {
+        auto all = co2::whenAll(makeTracedVoidTask(0), makeLoggedTask(10),
+                                makeTracedVoidTask(2), makeLoggedTask(20),
+                                makeTracedVoidTask(4));
+        auto driver =
+            [](decltype(all)& op) CO2_BEG(
+                co2::Task<int>, (op),
+                co2::detail::ResultStorage<
+                    std::tuple<WhenAllLoggedValue, WhenAllLoggedValue>>
+                    out;) {
+                whenAllExtractTrace().clear();
+                CO2_AWAIT_SET(out, op);
+                CO2_RETURN(std::get<0>(out.get()).id + std::get<1>(out.get()).id);
+            }
+        CO2_END;
+        auto const sum = co2::syncWait(driver(all));
+        CHECK(sum == 30);
+        // 两次移动构造进目标 tuple（再加赋值到 out），顺序严格先 10 后 20。
+        CHECK(whenAllExtractTrace().size() >= 2U);
+        CHECK(whenAllExtractTrace()[0] == 10 and whenAllExtractTrace()[1] == 20);
+    }
+#if CO2_HAS_EXCEPTIONS
+    {
+        // 两个非 void 子任务均正常产值（第 1 次移动进入 TaskPromise 不抛），在 whenAll::collect
+        // 取值移动（第 2 次移动）时抛异常：GCC 与 Clang 都必须确定性地先取并抛出第 1 个（11）。
+        int caughtId = 0;
+        try {
+            static_cast<void>(co2::syncWait(
+                co2::whenAll(makeTracedVoidTask(0), makeLoggedTask(11, 1),
+                             makeLoggedTask(22, 1))));
+        } catch (int const id) {
+            caughtId = id;
+        }
+        CHECK(caughtId == 11);
+    }
+#endif
+    {
+        // vector<Task<CopyOnly>> 不在这里：std::vector<CopyOnly> 不能 reserve / push_back，
+        // 见 when_all_range_copy_only_compile_fail_test.cpp。
+        auto const tupRes = co2::syncWait(
+            co2::whenAll(copyOnlyTask(), makeIntValueTask(5), makeTracedVoidTask(0)));
+        CHECK(tupRes.has_value());
+        CHECK(std::get<0>(*tupRes).number == 65 and std::get<1>(*tupRes) == 5);
+
+        auto const asResTup =
+            co2::syncWait(co2::asResult(co2::whenAll(copyOnlyTask(), makeIntValueTask(7))));
+        CHECK(asResTup.has_value() and asResTup->hasValue());
+        CHECK(std::get<0>(asResTup->value()).number == 65 and
+              std::get<1>(asResTup->value()) == 7);
+    }
+
+    // A4：Promise const 句柄、有序集合与哈希集合。
+    {
+        auto box1 = makesConstPromiseInspectable();
+        auto box2 = makesConstPromiseInspectable();
+        auto const& constPromise =
+            static_cast<ConstPromiseInspectable::promise_type const&>(box1.handle.promise());
+        auto const constHandle =
+            co2::coroutine_handle<ConstPromiseInspectable::promise_type const>::from_promise(
+                constPromise);
+        CHECK(constHandle == box1.handle);
+        CHECK(constHandle.address() == box1.handle.address());
+        CHECK(&constHandle.promise() == &constPromise and constHandle.promise().marker == 123);
+        box1.handle.promise().stopSrc.request_stop();
+        CHECK(co2::detail::stopTokenOf(constHandle).stop_requested());
+        CHECK(co2::detail::stopRequestedOf(constHandle));
+
+        std::set<co2::coroutine_handle<>> ordered{box1.handle, box2.handle, nullptr};
+        CHECK(ordered.size() == 3U and ordered.count(constHandle) == 1U);
+        std::unordered_set<co2::coroutine_handle<>> hashed{box1.handle, box2.handle, nullptr};
+        CHECK(hashed.size() == 3U and hashed.count(constHandle) == 1U);
+    }
+
+    // A5：elements_of 右值内置数组与 CopyOnly 右值范围。
+    {
+        std::vector<int> values;
+        for (int const v : yieldsFromRvalueArraysAndCopyOnlyRange()) values.push_back(v);
+        CHECK((values == std::vector<int>{1, 2, 3, 10, 20, 30}));
+
+        int ptrSum = 0;
+        for (auto& ptr : yieldsMovedUniquePtrArray()) ptrSum += *ptr;
+        CHECK(ptrSum == 15);
+    }
+
+    // A6：CO2_AWAIT_SET 三元条件左值与不可移动上下文布尔 await_ready()。
+    CHECK(co2::syncWait(awaitsTernaryTargetsAndContextualBool(true)) == 1030);
+    CHECK(co2::syncWait(awaitsTernaryTargetsAndContextualBool(false)) == 1525);
+#if CO2_CPLUSPLUS >= 201703L
+    ImmovableFlagAwaiter immovableFlag{99};
+    CHECK(co2::syncWait(immovableFlag) == 99);
+    CHECK(co2::syncWait(co2::asResult(co2::unstoppable(immovableFlag)))->value() == 99);
+#endif
+}
+
+// ===========================================================================
+// 第四轮独立复审（#1–#11 与 A4 三路比较概念）全量回归护栏
+// ===========================================================================
+namespace audit_round4 {
+
+// ---- #1：保存 elements_of 返回值跨分号后范围仍然存活 ----
+int liveTrackedRanges = 0;
+
+struct TrackedOwnedRange {
+    int items[3]{10, 20, 30};
+    TrackedOwnedRange() noexcept { ++liveTrackedRanges; }
+    TrackedOwnedRange(TrackedOwnedRange&&) noexcept { ++liveTrackedRanges; }
+    TrackedOwnedRange(TrackedOwnedRange const&) = delete;
+    ~TrackedOwnedRange() { --liveTrackedRanges; }
+
+    int const* begin() const noexcept { return items; }
+    int const* end() const noexcept { return items + 3; }
+};
+
+int liveCopyOnlyRanges = 0;
+
+struct TrackedCopyOnlyRange {
+    int items[2]{40, 50};
+    TrackedCopyOnlyRange() noexcept { ++liveCopyOnlyRanges; }
+    TrackedCopyOnlyRange(TrackedCopyOnlyRange&&) = delete;
+    TrackedCopyOnlyRange(TrackedCopyOnlyRange const&) noexcept { ++liveCopyOnlyRanges; }
+    ~TrackedCopyOnlyRange() { --liveCopyOnlyRanges; }
+
+    int const* begin() const noexcept { return items; }
+    int const* end() const noexcept { return items + 2; }
+};
+
+template <class Wrapped>
+auto consumeSavedElements(Wrapped items) CO2_BEG(co2::Generator<int>, (items)) {
+    CO2_YIELD(std::move(items));
+}
+CO2_END
+
+// ---- #2：左值 Task 等待期间转移宿主所有权 ----
+auto movesOwnerDuringRun(co2::Task<int>& source, co2::Task<int>& dest)
+    CO2_BEG(co2::Task<int>, (source, dest)) {
+    dest = std::move(source);
+    CO2_RETURN(42);
+}
+CO2_END
+
+// ---- #3：runRamp 三步解耦（CopyOnly 左值引用来源类别与 unique_ptr -> CopyOnly） ----
+struct CopyOnlyRampSource {
+    int value{17};
+    CopyOnlyRampSource() = default;
+    CopyOnlyRampSource(CopyOnlyRampSource&&) = delete;
+    CopyOnlyRampSource(CopyOnlyRampSource const&) = default;
+};
+
+struct RampCategoryTarget {
+    int tag{};
+    RampCategoryTarget(CopyOnlyRampSource&&) noexcept : tag{1} {}
+    RampCategoryTarget(CopyOnlyRampSource const&) noexcept : tag{2} {}
+
+    struct promise_type {
+        CopyOnlyRampSource source{};
+        CopyOnlyRampSource& get_return_object() noexcept { return source; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesRampCategoryTarget() CO2_BEG(RampCategoryTarget, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+struct CopyOnlyFromUniquePtr {
+    int value{};
+    CopyOnlyFromUniquePtr(std::unique_ptr<int>&& ptr) noexcept : value{*ptr} {}
+    CopyOnlyFromUniquePtr(CopyOnlyFromUniquePtr&&) = delete;
+    CopyOnlyFromUniquePtr(CopyOnlyFromUniquePtr const&) = default;
+
+    struct promise_type {
+        std::unique_ptr<int> get_return_object() {
+            return std::unique_ptr<int>(new int(7));
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesCopyOnlyFromUniquePtr() CO2_BEG(CopyOnlyFromUniquePtr, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- #4：分配失败返回对象的隐式转换语义 ----
+struct FailureSource {};
+
+struct CopyOnlyFailureReturn {
+    int tag{};
+    explicit CopyOnlyFailureReturn(FailureSource&&) noexcept : tag{1} {}
+    CopyOnlyFailureReturn(FailureSource const&) noexcept : tag{2} {}
+    CopyOnlyFailureReturn(CopyOnlyFailureReturn&&) = delete;
+    CopyOnlyFailureReturn(CopyOnlyFailureReturn const&) = default;
+
+    struct promise_type {
+        static void* operator new(std::size_t) noexcept { return nullptr; }
+        static void operator delete(void*) noexcept {}
+        static FailureSource get_return_object_on_allocation_failure() noexcept {
+            return FailureSource{};
+        }
+        FailureSource get_return_object() noexcept {
+            return FailureSource{};
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto failsAllocationWithCopyOnlyReturn() CO2_BEG(CopyOnlyFailureReturn, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- #5 & #6：TaskPromise::return_value 直接初始化的重载选择 + 同型 explicit 移动 ----
+template <class Promise, class Arg, class = void>
+struct CanCallTaskReturnValue : std::false_type {};
+
+template <class Promise, class Arg>
+struct CanCallTaskReturnValue<
+    Promise, Arg,
+    decltype(std::declval<Promise&>().return_value(std::declval<Arg>()))>
+    : std::true_type {};
+
+
+struct DualTaskSource {};
+
+struct DualTaskTarget {
+    int tag{};
+    explicit DualTaskTarget(DualTaskSource&&) noexcept : tag{1} {}
+    DualTaskTarget(DualTaskSource const&) noexcept : tag{2} {}
+};
+
+struct CopyOnlyDualTaskTarget {
+    int tag{};
+    explicit CopyOnlyDualTaskTarget(DualTaskSource&&) noexcept : tag{1} {}
+    CopyOnlyDualTaskTarget(DualTaskSource const&) noexcept : tag{2} {}
+    CopyOnlyDualTaskTarget(CopyOnlyDualTaskTarget&&) = delete;
+    CopyOnlyDualTaskTarget(CopyOnlyDualTaskTarget const&) = default;
+};
+
+auto returnsDualTaskTarget() CO2_BEG(co2::Task<DualTaskTarget>, ()) {
+    CO2_RETURN(DualTaskSource{});
+}
+CO2_END
+
+auto returnsCopyOnlyDualTaskTarget() CO2_BEG(co2::Task<CopyOnlyDualTaskTarget>, ()) {
+    CO2_RETURN(DualTaskSource{});
+}
+CO2_END
+
+struct ExplicitMoveOnlyTaskResult {
+    int number;
+    explicit ExplicitMoveOnlyTaskResult(int v) noexcept : number{v} {}
+    explicit ExplicitMoveOnlyTaskResult(ExplicitMoveOnlyTaskResult&& other) noexcept
+        : number{other.number} {
+        other.number = -1;
+    }
+    ExplicitMoveOnlyTaskResult(ExplicitMoveOnlyTaskResult const&) = delete;
+};
+
+static_assert(
+    CanCallTaskReturnValue<co2::detail::TaskPromise<ExplicitMoveOnlyTaskResult>,
+                           ExplicitMoveOnlyTaskResult>::value,
+    "same-type explicit move-only must be accepted by TaskPromise::return_value");
+
+#if CO2_CPLUSPLUS >= 201703L
+auto returnsExplicitMoveOnlyTaskResult()
+    CO2_BEG(co2::Task<ExplicitMoveOnlyTaskResult>, ()) {
+    CO2_RETURN(ExplicitMoveOnlyTaskResult{55});
+}
+CO2_END
+
+// ---- #7：whenAll(Task<CopyOnly>, Task<std::unique_ptr<int>>) ----
+auto makesUniquePtr35() CO2_BEG(co2::Task<std::unique_ptr<int>>, ()) {
+    CO2_RETURN(std::unique_ptr<int>(new int(35)));
+}
+CO2_END
+
+auto setsTrailingVoidFlag(int& flag) CO2_BEG(co2::Task<void>, (flag)) {
+    flag = 1;
+    CO2_RETURN();
+}
+CO2_END
+
+auto discardsMixedCopyAndMoveTuple(int& voidRan)
+    CO2_BEG(co2::Task<void>, (voidRan)) {
+    CO2_AWAIT(co2::whenAll(copyOnlyTask(), makesUniquePtr35()));
+    CO2_AWAIT(co2::whenAll(copyOnlyTask(), makesUniquePtr35(),
+                           setsTrailingVoidFlag(voidRan)));
+    CO2_RETURN();
+}
+CO2_END
+
+void checksMixedCopyAndMoveTupleWithTrailingVoid() {
+    int voidRan = 0;
+    auto awaiter = co2::whenAll(copyOnlyTask(), makesUniquePtr35(),
+                                setsTrailingVoidFlag(voidRan));
+    co2::detail::SyncWaitState state;
+    co2::detail::SyncWaitCompletion completion{state};
+    if (not awaiter.await_ready()) {
+        if (awaiter.await_suspend(completion.handle())) state.wait();
+    }
+    auto const tup = awaiter.await_resume();
+    CHECK(std::get<0>(tup).number == 65);
+    CHECK(*std::get<1>(tup) == 35);
+    CHECK(voidRan == 1);
+}
+#endif
+
+// ---- #8：C++17+ 空 const optional::value_or 纯右值直返不触发抛异常拷贝 ----
+#if CO2_CPLUSPLUS >= 201703L && CO2_HAS_EXCEPTIONS
+struct ThrowingCopyOnlyFallback {
+    int value;
+    explicit ThrowingCopyOnlyFallback(int v) noexcept : value{v} {}
+    ThrowingCopyOnlyFallback(ThrowingCopyOnlyFallback&&) = delete;
+    ThrowingCopyOnlyFallback(ThrowingCopyOnlyFallback const&) { throw 88; }
+};
+#endif
+
+// ---- #9：const Range 右值在 elements_of(std::move(r)) 中保留 const 迭代 ----
+struct DualConstQualRange {
+    int mutElem[1]{1};
+    int constElem[1]{2};
+    DualConstQualRange() = default;
+    DualConstQualRange(DualConstQualRange&&) = default;
+    DualConstQualRange(DualConstQualRange const&) = default;
+
+    int* begin() noexcept { return mutElem; }
+    int* end() noexcept { return mutElem + 1; }
+    int const* begin() const noexcept { return constElem; }
+    int const* end() const noexcept { return constElem + 1; }
+};
+
+struct DualConstQualCopyOnlyRange {
+    int mutElem[1]{1};
+    int constElem[1]{2};
+    DualConstQualCopyOnlyRange() = default;
+    DualConstQualCopyOnlyRange(DualConstQualCopyOnlyRange&&) = delete;
+    DualConstQualCopyOnlyRange(DualConstQualCopyOnlyRange const&) = default;
+
+    int* begin() noexcept { return mutElem; }
+    int* end() noexcept { return mutElem + 1; }
+    int const* begin() const noexcept { return constElem; }
+    int const* end() const noexcept { return constElem + 1; }
+};
+
+auto yieldsMovedConstRange()
+    CO2_BEG(co2::Generator<int>, (), DualConstQualRange const constRange{};
+            DualConstQualRange mutRange{};
+            DualConstQualCopyOnlyRange const constCopyOnly{};
+            DualConstQualCopyOnlyRange mutCopyOnly{};) {
+    CO2_YIELD(co2::elements_of(std::move(constRange)));
+    CO2_YIELD(co2::elements_of(std::move(mutRange)));
+    CO2_YIELD(co2::elements_of(std::move(constCopyOnly)));
+    CO2_YIELD(co2::elements_of(std::move(mutCopyOnly)));
+}
+CO2_END
+
+// ---- #10：前置声明不完整类型左值借用配合 ADL begin/end ----
+struct IncompleteAdlRange;
+int const* begin(IncompleteAdlRange&) noexcept;
+int const* end(IncompleteAdlRange&) noexcept;
+
+auto yieldsFromIncompleteLvalueRange(IncompleteAdlRange& range)
+    CO2_BEG(co2::Generator<int>, (range)) {
+    CO2_YIELD(co2::elements_of(range));
+}
+CO2_END
+
+struct IncompleteAdlRange {
+    int items[2]{9, 10};
+};
+
+int const* begin(IncompleteAdlRange& range) noexcept { return range.items; }
+int const* end(IncompleteAdlRange& range) noexcept { return range.items + 2; }
+
+// ---- #11 & A4：{0} 初始化无二义性与 C++20 std::three_way_comparable ----
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wzero-as-null-pointer-constant"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wzero-as-null-pointer-constant"
+#endif
+constexpr co2::coroutine_handle<> zeroVoidHandle{0};
+constexpr co2::coroutine_handle<ConstPromiseInspectable::promise_type> zeroTypedHandle{0};
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+static_assert(not zeroVoidHandle, "coroutine_handle<>{0} must resolve to nullptr_t");
+static_assert(not zeroTypedHandle,
+              "coroutine_handle<Promise>{0} must resolve to nullptr_t");
+
+#if CO2_CPLUSPLUS >= 202002L && defined(__cpp_lib_three_way_comparison) && \
+    __cpp_lib_three_way_comparison >= 201907L
+static_assert(std::three_way_comparable<co2::coroutine_handle<>>,
+              "coroutine_handle<> must satisfy std::three_way_comparable in C++20");
+static_assert(
+    std::three_way_comparable<
+        co2::coroutine_handle<ConstPromiseInspectable::promise_type>>,
+    "coroutine_handle<Promise> must satisfy std::three_way_comparable in C++20");
+#endif
+
+void independentAuditRoundFourGuardsHold() {
+    // #1：跨分号持有右值范围
+    CHECK(liveTrackedRanges == 0);
+    {
+        auto items = co2::elements_of(TrackedOwnedRange{});
+        CHECK(liveTrackedRanges == 1);
+        std::vector<int> out;
+        for (int const v : consumeSavedElements(std::move(items))) out.push_back(v);
+        CHECK((out == std::vector<int>{10, 20, 30}));
+    }
+    CHECK(liveTrackedRanges == 0);
+
+    CHECK(liveCopyOnlyRanges == 0);
+    {
+        auto items = co2::elements_of(TrackedCopyOnlyRange{});
+        CHECK(liveCopyOnlyRanges >= 1);
+        std::vector<int> out;
+        for (int const v : consumeSavedElements(items)) out.push_back(v);
+        CHECK((out == std::vector<int>{40, 50}));
+    }
+    CHECK(liveCopyOnlyRanges == 0);
+
+    {
+        using PairArray = int[2];
+        auto arrItems = co2::elements_of(PairArray{7, 8});
+        std::vector<int> out;
+        for (int const v : consumeSavedElements(std::move(arrItems))) out.push_back(v);
+        CHECK((out == std::vector<int>{7, 8}));
+    }
+
+    // #2：左值 Task 等待期间移动宿主所有权
+    {
+        co2::Task<int> source;
+        co2::Task<int> dest;
+        source = movesOwnerDuringRun(source, dest);
+        auto const outcome = co2::syncWait(co2::asResult(source));
+        CHECK(outcome.has_value() and outcome->hasValue() and outcome->value() == 42);
+        CHECK(not static_cast<bool>(source));
+        CHECK(static_cast<bool>(dest));
+    }
+
+    // #3：runRamp 三步解耦
+    CHECK(makesRampCategoryTarget().tag == 1);
+    CHECK(makesCopyOnlyFromUniquePtr().value == 7);
+
+    // #4：分配失败返回对象保持隐式转换语义
+    CHECK(CopyOnlyFailureReturn{FailureSource{}}.tag == 1);
+    CHECK(failsAllocationWithCopyOnlyReturn().tag == 2);
+
+    // #5：直接初始化时 explicit 构造函数参与重载决议，右值来源选中 explicit 的那个
+    // （std::execution::task 的 result.emplace 也是这样选）。
+    CHECK(co2::syncWait(returnsDualTaskTarget())->tag == 1);
+    CHECK(co2::syncWait(returnsCopyOnlyDualTaskTarget())->tag == 1);
+
+#if CO2_CPLUSPLUS >= 201703L
+    // #6：同型 explicit 移动类型端到端返回
+    {
+        auto const explicitRes = co2::syncWait(returnsExplicitMoveOnlyTaskResult());
+        CHECK(explicitRes.has_value() and explicitRes->number == 55);
+    }
+
+    // #7：混合 CopyOnly 与 MoveOnly 元素的 tuple
+    {
+        int trailingRan = 0;
+        CHECK(co2::syncWait(discardsMixedCopyAndMoveTuple(trailingRan)).has_value());
+        CHECK(trailingRan == 1);
+        checksMixedCopyAndMoveTupleWithTrailingVoid();
+    }
+#endif
+
+#if CO2_CPLUSPLUS >= 201703L && CO2_HAS_EXCEPTIONS
+    // #8：空 const optional::value_or 纯右值直返不调用会抛异常的拷贝构造
+    {
+        co2::optional<ThrowingCopyOnlyFallback> const emptyOpt{};
+        auto const got = emptyOpt.value_or(42);
+        CHECK(got.value == 42);
+    }
+#endif
+
+    // #9：const Range 右值保留 const 迭代
+    {
+        std::vector<int> out;
+        for (int const v : yieldsMovedConstRange()) out.push_back(v);
+        CHECK((out == std::vector<int>{2, 1, 2, 1}));
+    }
+
+    // #10：前置声明不完整左值范围
+    {
+        IncompleteAdlRange incomplete{};
+        std::vector<int> out;
+        for (int const v : yieldsFromIncompleteLvalueRange(incomplete)) out.push_back(v);
+        CHECK((out == std::vector<int>{9, 10}));
+    }
+}
+
+} // namespace audit_round4
+
+// ===========================================================================
+// 第五轮（针对第四轮独立复核 8 项 P2 与补充边界）定向回归护栏
+// ===========================================================================
+namespace audit_round5 {
+
+// ---- 1：花括号列表返回聚合、标量 bool 按直接初始化 ----
+struct PositionAggregate {
+    int x;
+    int y;
+};
+
+auto returnsExplicitBracedPosition() CO2_BEG(co2::Task<PositionAggregate>, ()) {
+    CO2_RETURN({11, 22});
+}
+CO2_END
+
+struct ExplicitBoolImplicitZero {
+    explicit operator bool() const noexcept { return true; }
+    operator int() const noexcept { return 0; }
+};
+
+auto returnsDirectlyConvertedBool() CO2_BEG(co2::Task<bool>, ()) {
+    CO2_RETURN(ExplicitBoolImplicitZero{});
+}
+CO2_END
+
+// ---- 2：同型 std::tuple<CopyOnly, int> 返回 ----
+using CopyOnlyIntTuple = std::tuple<CopyOnlyValue, int>;
+
+auto returnsSameTypeCopyOnlyTuple() CO2_BEG(co2::Task<CopyOnlyIntTuple>, ()) {
+    CO2_RETURN(CopyOnlyIntTuple{CopyOnlyValue{31}, 10});
+}
+CO2_END
+
+// ---- 3 & 行 35：getter 返回 std::tuple<CopyOnly>&& / 值快照，及 C++14 移动跳数不增加 ----
+struct FromCopyOnlyTupleRvalue {
+    int value{};
+    FromCopyOnlyTupleRvalue(std::tuple<CopyOnlyValue> const& tup) noexcept
+        : value{std::get<0>(tup).number} {}
+
+    struct promise_type {
+        std::tuple<CopyOnlyValue> stored{CopyOnlyValue{12}};
+        std::tuple<CopyOnlyValue>&& get_return_object() noexcept {
+            return std::move(stored);
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesFromCopyOnlyTupleRvalue() CO2_BEG(FromCopyOnlyTupleRvalue, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+struct FromCopyOnlyTupleValue {
+    int value{};
+    FromCopyOnlyTupleValue(std::tuple<CopyOnlyValue> const& tup) noexcept
+        : value{std::get<0>(tup).number} {}
+
+    struct promise_type {
+        std::tuple<CopyOnlyValue> stored{CopyOnlyValue{12}};
+        std::tuple<CopyOnlyValue> const get_return_object() noexcept {
+            return stored;
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesFromCopyOnlyTupleValue() CO2_BEG(FromCopyOnlyTupleValue, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+int rampMoveCount = 0;
+
+struct RampMoveCounter {
+    int value{9};
+    RampMoveCounter() noexcept = default;
+    RampMoveCounter(RampMoveCounter&& other) noexcept : value{other.value} {
+        ++rampMoveCount;
+    }
+    RampMoveCounter(RampMoveCounter const&) = delete;
+
+    struct promise_type {
+        RampMoveCounter get_return_object() noexcept { return RampMoveCounter{}; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto countsRampMoves() CO2_BEG(RampMoveCounter, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- 4：C++14 异型左值失败对象 S& -> CopyOnly R ----
+struct FailureHeteroLvalueSource {
+    int tag{2};
+};
+
+FailureHeteroLvalueSource globalFailureLvalueSource{};
+
+struct CopyOnlyFromLvalueFailure {
+    int value{};
+    CopyOnlyFromLvalueFailure(FailureHeteroLvalueSource const& src) noexcept
+        : value{src.tag} {}
+    CopyOnlyFromLvalueFailure(CopyOnlyFromLvalueFailure&&) = delete;
+    CopyOnlyFromLvalueFailure(CopyOnlyFromLvalueFailure const&) = default;
+
+    struct promise_type {
+        static void* operator new(std::size_t) noexcept { return nullptr; }
+        static void operator delete(void*) noexcept {}
+        static FailureHeteroLvalueSource&
+        get_return_object_on_allocation_failure() noexcept {
+            return globalFailureLvalueSource;
+        }
+        FailureHeteroLvalueSource& get_return_object() noexcept {
+            return globalFailureLvalueSource;
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto failsWithHeteroLvalueSource() CO2_BEG(CopyOnlyFromLvalueFailure, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- 5：公开根 syncWait(whenAll(...)) 支持混合 tuple 及删除 C(C const&&) 的 CopyOnly ----
+struct StrictCopyOnly {
+    int number;
+    explicit StrictCopyOnly(int v) noexcept : number{v} {}
+    StrictCopyOnly(StrictCopyOnly const& other) noexcept : number{other.number} {}
+    StrictCopyOnly(StrictCopyOnly&&) = delete;
+    StrictCopyOnly(StrictCopyOnly const&&) = delete;
+};
+
+#if CO2_CPLUSPLUS >= 201703L
+auto makesStrictCopyOnlyTask() CO2_BEG(co2::Task<StrictCopyOnly>, ()) {
+    CO2_RETURN(StrictCopyOnly{65});
+}
+CO2_END
+#endif
+
+// ---- 7：elements_of(std::move(constRange)) 复制不移动 ----
+int constRangeMoves = 0;
+
+struct CopySafeMoveTrackedRange {
+    int item[1]{42};
+    CopySafeMoveTrackedRange() noexcept = default;
+    CopySafeMoveTrackedRange(CopySafeMoveTrackedRange const&) noexcept = default;
+    CopySafeMoveTrackedRange(CopySafeMoveTrackedRange&&) {
+        ++constRangeMoves;
+#if CO2_HAS_EXCEPTIONS
+        throw 99;
+#endif
+    }
+
+    int const* begin() const noexcept { return item; }
+    int const* end() const noexcept { return item + 1; }
+};
+
+auto yieldsFromConstThrowOnMoveRange()
+    CO2_BEG(co2::Generator<int>, (), CopySafeMoveTrackedRange const constRange{};) {
+    CO2_YIELD(co2::elements_of(std::move(constRange)));
+}
+CO2_END
+
+void independentAuditRoundFiveGuardsHold() {
+    // 1：花括号列表可用；标量 bool 按直接初始化选中 explicit operator bool，结果 true
+    // （复制初始化只看得到 operator int，结果会是 false）。
+    {
+        auto const pos = co2::syncWait(returnsExplicitBracedPosition());
+        CHECK(pos.has_value() and pos->x == 11 and pos->y == 22);
+        bool const copyInitialised = ExplicitBoolImplicitZero{};
+        bool const directInitialised(ExplicitBoolImplicitZero{});
+        CHECK(not copyInitialised and directInitialised);
+        auto const taskBool = co2::syncWait(returnsDirectlyConvertedBool());
+        CHECK(taskBool.has_value() and *taskBool == true);
+    }
+
+    // 2 & 行 37：同型 CopyOnly tuple 返回与 optional::value_or 右值回退
+    {
+        auto const tup = co2::syncWait(returnsSameTypeCopyOnlyTuple());
+        CHECK(tup.has_value());
+        CHECK(std::get<0>(*tup).number + std::get<1>(*tup) == 41);
+
+        co2::optional<CopyOnlyIntTuple> emptyOpt;
+        CopyOnlyIntTuple fallback{CopyOnlyValue{19}, 23};
+        auto const& resolvedRef = emptyOpt.value_or(std::move(fallback));
+        CHECK(std::get<0>(resolvedRef).number + std::get<1>(resolvedRef) == 42);
+#if CO2_CPLUSPLUS >= 201703L
+        CopyOnlyIntTuple fallback17{CopyOnlyValue{19}, 23};
+        auto const resolvedVal = emptyOpt.value_or(std::move(fallback17));
+        CHECK(std::get<0>(resolvedVal).number + std::get<1>(resolvedVal) == 42);
+#endif
+    }
+
+    // 3 & 行 35：tuple<CopyOnly> getter 快照与 C++14 -fno-elide-constructors 移动跳数
+    CHECK(makesFromCopyOnlyTupleRvalue().value == 12);
+    CHECK(makesFromCopyOnlyTupleValue().value == 12);
+    rampMoveCount = 0;
+    CHECK(countsRampMoves().value == 9);
+    CHECK(rampMoveCount <= 8); // runRamp 内部仅 5 次（优于基线 6 次、R3 的 7 次与 R4 的 9 次）
+
+    // 4：异型左值失败对象 S& -> CopyOnly R
+    CHECK(failsWithHeteroLvalueSource().value == 2);
+
+#if CO2_CPLUSPLUS >= 201703L
+    // 5：公开同步根 syncWait(whenAll(...)) 支持混合 CopyOnly / StrictCopyOnly + unique_ptr
+    {
+        auto const mixed = co2::syncWait(
+            co2::whenAll(copyOnlyTask(), audit_round4::makesUniquePtr35()));
+        CHECK(mixed.has_value());
+        CHECK(std::get<0>(*mixed).number == 65 and *std::get<1>(*mixed) == 35);
+
+        int voidRan = 0;
+        auto const strictMixed = co2::syncWait(
+            co2::whenAll(makesStrictCopyOnlyTask(), audit_round4::makesUniquePtr35(),
+                         audit_round4::setsTrailingVoidFlag(voidRan)));
+        CHECK(strictMixed.has_value() and voidRan == 1);
+        CHECK(std::get<0>(*strictMixed).number == 65 and
+              *std::get<1>(*strictMixed) == 35);
+    }
+#endif
+
+    // 7：elements_of(std::move(constRange)) 零次移动
+    {
+        constRangeMoves = 0;
+        std::vector<int> out;
+        for (int const v : yieldsFromConstThrowOnMoveRange()) out.push_back(v);
+        CHECK((out == std::vector<int>{42}));
+        CHECK(constRangeMoves == 0);
+    }
+}
+
+} // namespace audit_round5
+
+// ============================================================================
+// 第五轮修复独立复核（第六轮修复）回归护栏
+// ============================================================================
+namespace audit_round6 {
+
+#if CO2_CPLUSPLUS >= 201703L
+thread_local int workerResumeTlsTag = 0;
+int liveImmovables = 0;
+int immovableConstructedCount = 0;
+
+struct ImmovableSyncResult {
+    int value;
+    bool frameActiveAtResume;
+    bool stopPossibleAtResume;
+    int tlsAtResume;
+
+    explicit ImmovableSyncResult(int v, bool active, bool stopPossible, int tls) noexcept
+        : value{v},
+          frameActiveAtResume{active},
+          stopPossibleAtResume{stopPossible},
+          tlsAtResume{tls} {
+        ++liveImmovables;
+        ++immovableConstructedCount;
+    }
+    ImmovableSyncResult(ImmovableSyncResult const&) = delete;
+    ImmovableSyncResult(ImmovableSyncResult&&) = delete;
+    ImmovableSyncResult& operator=(ImmovableSyncResult const&) = delete;
+    ImmovableSyncResult& operator=(ImmovableSyncResult&&) = delete;
+    ~ImmovableSyncResult() { --liveImmovables; }
+};
+
+struct ImmovableFalseSuspendAwaiter {
+    co2::coroutine_handle<co2::detail::TaskPromise<void>> saved{};
+
+    bool await_ready() const noexcept { return false; }
+
+    bool await_suspend(
+        co2::coroutine_handle<co2::detail::TaskPromise<void>> const h) noexcept {
+        saved = h;
+        return false;
+    }
+
+    ImmovableSyncResult await_resume() const noexcept {
+        return ImmovableSyncResult{
+            51, static_cast<bool>(saved) && not saved.done(),
+            saved.promise().get_stop_token().stop_possible(), workerResumeTlsTag};
+    }
+};
+
+struct ImmovableWorkerResumeAwaiter {
+    co2::coroutine_handle<co2::detail::TaskPromise<void>> saved{};
+    std::thread* workerSlot{};
+
+    bool await_ready() const noexcept { return false; }
+
+    void await_suspend(
+        co2::coroutine_handle<co2::detail::TaskPromise<void>> const h) {
+        saved = h;
+        auto* const slot = workerSlot;
+        *slot = std::thread{[h] {
+            workerResumeTlsTag = 17;
+            h.resume();
+        }};
+    }
+
+    ImmovableSyncResult await_resume() const noexcept {
+        return ImmovableSyncResult{
+            52, static_cast<bool>(saved) && not saved.done(),
+            saved.promise().get_stop_token().stop_possible(), workerResumeTlsTag};
+    }
+};
+
+struct ImmovableOutcomeAwaiter {
+    co2::Completion outcome;
+    int* resumeCalls{};
+
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+
+    co2::Completion await_completion() noexcept { return std::move(outcome); }
+
+    ImmovableSyncResult await_resume() const noexcept {
+        ++*resumeCalls;
+        return ImmovableSyncResult{-1, false, false, 0};
+    }
+};
+
+#if CO2_HAS_EXCEPTIONS
+struct ImmovableResumeThrowAwaiter {
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(co2::coroutine_handle<>) const noexcept { return false; }
+    ImmovableSyncResult await_resume() const { throw 91; }
+};
+#endif
+
+struct BareImmovableLvalueAwaiter {
+    int payload;
+    int resumes{};
+
+    explicit BareImmovableLvalueAwaiter(int p) noexcept : payload{p} {}
+    BareImmovableLvalueAwaiter(BareImmovableLvalueAwaiter const&) = delete;
+    BareImmovableLvalueAwaiter(BareImmovableLvalueAwaiter&&) = delete;
+
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(co2::coroutine_handle<>) const noexcept { return false; }
+
+    ImmovableSyncResult await_resume() noexcept {
+        ++resumes;
+        return ImmovableSyncResult{payload, true, false, workerResumeTlsTag};
+    }
+};
+#endif
+
+// ---- P2 #2 & 行 37：同型 runRamp 保留 explicit R(R&&) 优先于隐式 R(R const&) + 异型跳数 ----
+int explicitRampMoves = 0;
+int implicitRampCopies = 0;
+
+struct ExplicitMoveImplicitCopyRamp {
+    int tag{};
+    ExplicitMoveImplicitCopyRamp() noexcept : tag{0} {}
+    explicit ExplicitMoveImplicitCopyRamp(ExplicitMoveImplicitCopyRamp&&) noexcept
+        : tag{1} {
+        ++explicitRampMoves;
+    }
+    ExplicitMoveImplicitCopyRamp(ExplicitMoveImplicitCopyRamp const&) noexcept
+        : tag{2} {
+        ++implicitRampCopies;
+    }
+
+    struct promise_type;
+};
+
+struct ExplicitMoveImplicitCopyRamp::promise_type {
+    ExplicitMoveImplicitCopyRamp stored{};
+    ExplicitMoveImplicitCopyRamp&& get_return_object() noexcept {
+        return std::move(stored);
+    }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+auto makesExplicitMoveImplicitCopyRamp() CO2_BEG(ExplicitMoveImplicitCopyRamp, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+int heteroIntRampMoves = 0;
+
+struct HeteroIntRampMoveCounter {
+    int value{};
+    explicit HeteroIntRampMoveCounter(int v) noexcept : value{v} {}
+    HeteroIntRampMoveCounter(HeteroIntRampMoveCounter&& other) noexcept
+        : value{other.value} {
+        ++heteroIntRampMoves;
+    }
+    HeteroIntRampMoveCounter(HeteroIntRampMoveCounter const&) = delete;
+
+    struct promise_type {
+        int get_return_object() noexcept { return 14; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto countsHeteroIntRampMoves() CO2_BEG(HeteroIntRampMoveCounter, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- P2 #3：C++14 失败对象 Derived& -> CopyOnly Base 保留可变复制 ----
+struct DerivedFailureBase;
+struct DerivedFailureChild;
+
+struct DerivedFailureBase {
+    int firstTag{};
+    int lastTag{};
+    explicit DerivedFailureBase(int init) noexcept : firstTag{init}, lastTag{init} {}
+    DerivedFailureBase(DerivedFailureBase& other) noexcept
+        : firstTag{other.firstTag == 0 ? 1 : other.firstTag}, lastTag{1} {}
+    DerivedFailureBase(DerivedFailureBase const& other) noexcept
+        : firstTag{other.firstTag == 0 ? 2 : other.firstTag}, lastTag{2} {}
+    DerivedFailureBase(DerivedFailureBase&&) = delete;
+
+    struct promise_type;
+};
+
+struct DerivedFailureChild : DerivedFailureBase {
+    DerivedFailureChild() noexcept : DerivedFailureBase{0} {}
+};
+
+DerivedFailureChild globalDerivedFailureChild{};
+
+struct DerivedFailureBase::promise_type {
+    static void* operator new(std::size_t) noexcept { return nullptr; }
+    static void operator delete(void*) noexcept {}
+    static DerivedFailureChild& get_return_object_on_allocation_failure() noexcept {
+        return globalDerivedFailureChild;
+    }
+    DerivedFailureChild& get_return_object() noexcept {
+        return globalDerivedFailureChild;
+    }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+auto failsWithDerivedMutableLvalue() CO2_BEG(DerivedFailureBase, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- P2 #4：可隐式构造的联合体结果经公开 Task<U> + syncWait 返回 ----
+#if CO2_CPLUSPLUS >= 201703L
+struct UnionSource {
+    int value{42};
+};
+
+union ImplicitUnionResult {
+    int number;
+    ImplicitUnionResult(UnionSource const& src) noexcept : number{src.value} {}
+    explicit ImplicitUnionResult(ImplicitUnionResult&& other) noexcept
+        : number{other.number} {}
+    ImplicitUnionResult(ImplicitUnionResult const&) = delete;
+};
+
+auto returnsImplicitUnionResult() CO2_BEG(co2::Task<ImplicitUnionResult>, ()) {
+    CO2_RETURN(UnionSource{});
+}
+CO2_END
+#endif
+
+// ---- P2 #6：StrictCopyOnly 在 whenAll 取值复制时的副作用 / 异常顺序严格从左到右 ----
+#if CO2_HAS_EXCEPTIONS
+struct ArmedStrictCopyOnly {
+    int code;
+    int copiesLeft;
+    explicit ArmedStrictCopyOnly(int c, int left) noexcept
+        : code{c}, copiesLeft{left} {}
+    ArmedStrictCopyOnly(ArmedStrictCopyOnly const& other)
+        : code{other.code}, copiesLeft{other.copiesLeft - 1} {
+        if (other.copiesLeft <= 0) throw other.code;
+    }
+    ArmedStrictCopyOnly(ArmedStrictCopyOnly&&) = delete;
+    ArmedStrictCopyOnly(ArmedStrictCopyOnly const&&) = delete;
+};
+
+auto makesArmedStrictCopyOnly(int code)
+    CO2_BEG(co2::Task<ArmedStrictCopyOnly>, (code),
+            ArmedStrictCopyOnly local{0, 1};) {
+    local.code = code;
+    local.copiesLeft = 1; // 允许 CO2_RETURN 存入 TaskPromise 那一次复制，在 whenAll 取值复制时抛出
+    CO2_RETURN(local);
+}
+CO2_END
+
+auto awaitsTwoArmedStrictCopyOnly() CO2_BEG(co2::Task<int>, ()) {
+    CO2_AWAIT(co2::whenAll(makesArmedStrictCopyOnly(1), makesArmedStrictCopyOnly(2)));
+    CO2_RETURN(0);
+}
+CO2_END
+#endif
+
+// ---- P2 #8：C++14 optional<CopyOnly>::value_or 保持公开返回类型 T 与非 const 右值重载 ----
+struct CopyOnlyChoose {
+    int base{};
+    CopyOnlyChoose(int v) noexcept : base{v} {}
+    CopyOnlyChoose(CopyOnlyChoose const&) noexcept = default;
+    CopyOnlyChoose(CopyOnlyChoose&&) = delete;
+
+    int choose() && noexcept { return base + 1; }
+    int choose() const&& noexcept { return base + 2; }
+};
+
+struct CopyOnlyMutRvalueOnly {
+    int base{};
+    CopyOnlyMutRvalueOnly(int v) noexcept : base{v} {}
+    CopyOnlyMutRvalueOnly(CopyOnlyMutRvalueOnly const&) noexcept = default;
+    CopyOnlyMutRvalueOnly(CopyOnlyMutRvalueOnly&&) = delete;
+
+    int pick() && noexcept { return base + 5; }
+};
+
+static_assert(
+    std::is_same<decltype(std::declval<co2::optional<CopyOnlyChoose> const&>().value_or(
+                     40)),
+                 CopyOnlyChoose>::value,
+    "const& value_or must return T (not const T)");
+static_assert(
+    std::is_same<decltype(std::declval<co2::optional<CopyOnlyChoose>&&>().value_or(40)),
+                 CopyOnlyChoose>::value,
+    "&& value_or must return T (not const T)");
+
+// ---- 行 36：内置 const 右值数组零移动 + 仅提供 R(R const&&) 的 const 右值范围 ----
+int constArrayElemMoves = 0;
+
+struct CopySafeMoveThrowsElem {
+    int number{21};
+    CopySafeMoveThrowsElem() noexcept = default;
+    CopySafeMoveThrowsElem(CopySafeMoveThrowsElem const&) noexcept = default;
+    CopySafeMoveThrowsElem(CopySafeMoveThrowsElem&&) {
+        ++constArrayElemMoves;
+#if CO2_HAS_EXCEPTIONS
+        throw 77;
+#endif
+    }
+};
+
+auto yieldsFromConstBuiltInArray()
+    CO2_BEG(co2::Generator<CopySafeMoveThrowsElem const&>, (),
+            CopySafeMoveThrowsElem const arr1[2]{};
+            CopySafeMoveThrowsElem const arr2[1]{};
+            decltype(co2::elements_of(std::move(arr2))) saved{
+                co2::elements_of(std::move(arr2))};) {
+    CO2_YIELD(co2::elements_of(std::move(arr1)));
+    CO2_YIELD(std::move(saved));
+}
+CO2_END
+
+struct ConstRvalueMoveOnlyRange {
+    int item[1]{13};
+    ConstRvalueMoveOnlyRange() noexcept = default;
+    ConstRvalueMoveOnlyRange(ConstRvalueMoveOnlyRange const&& other) noexcept
+        : item{other.item[0]} {}
+    ConstRvalueMoveOnlyRange(ConstRvalueMoveOnlyRange&&) = delete;
+    ConstRvalueMoveOnlyRange(ConstRvalueMoveOnlyRange const&) = delete;
+
+    int const* begin() const noexcept { return item; }
+    int const* end() const noexcept { return item + 1; }
+};
+
+auto yieldsFromConstRvalueMoveOnlyRange()
+    CO2_BEG(co2::Generator<int>, (), ConstRvalueMoveOnlyRange const range{};) {
+    CO2_YIELD(co2::elements_of(std::move(range)));
+}
+CO2_END
+
+void independentAuditRoundSixGuardsHold() {
+#if CO2_CPLUSPLUS >= 201703L
+    // P1：不可移动结果在驱动协程恢复点原地构造（帧存活、工作线程 TLS、停止与错误不取值）
+    {
+        workerResumeTlsTag = 0;
+        co2::stop_source stopSrc;
+        auto const inlineRes =
+            co2::syncWait(ImmovableFalseSuspendAwaiter{}, stopSrc.get_token());
+        CHECK(inlineRes.has_value());
+        CHECK(inlineRes->value == 51);
+        CHECK(inlineRes->frameActiveAtResume);
+        CHECK(inlineRes->stopPossibleAtResume);
+        CHECK(inlineRes->tlsAtResume == 0);
+
+        std::thread worker;
+        co2::stop_source workerStopSrc;
+        auto const threadRes = co2::syncWait(
+            ImmovableWorkerResumeAwaiter{{}, &worker}, workerStopSrc.get_token());
+        if (worker.joinable()) worker.join();
+        CHECK(threadRes.has_value());
+        CHECK(threadRes->value == 52);
+        CHECK(threadRes->frameActiveAtResume);
+        CHECK(threadRes->stopPossibleAtResume);
+        CHECK(threadRes->tlsAtResume == 17);
+
+        int stoppedResumes = 0;
+        auto const stoppedRes = co2::syncWait(
+            ImmovableOutcomeAwaiter{co2::Completion::stopped(), &stoppedResumes});
+        CHECK(not stoppedRes.has_value());
+        CHECK(stoppedResumes == 0);
+
+#if CO2_HAS_EXCEPTIONS
+        int errorResumes = 0;
+        int caughtCode = 0;
+        try {
+            static_cast<void>(co2::syncWait(ImmovableOutcomeAwaiter{
+                co2::Completion::error(co2::Error{std::make_exception_ptr(61)}),
+                &errorResumes}));
+        } catch (int const code) {
+            caughtCode = code;
+        }
+        CHECK(caughtCode == 61 and errorResumes == 0);
+
+        liveImmovables = 0;
+        immovableConstructedCount = 0;
+        int resumeThrowCode = 0;
+        try {
+            static_cast<void>(co2::syncWait(ImmovableResumeThrowAwaiter{}));
+        } catch (int const code) {
+            resumeThrowCode = code;
+        }
+        CHECK(resumeThrowCode == 91);
+        CHECK(immovableConstructedCount == 0);
+        CHECK(liveImmovables == 0);
+#endif
+    }
+
+    // P2 #1：具名左值混合 whenAll + 返回不可移动值的裸左值 awaiter
+    {
+        auto namedAll = co2::whenAll(copyOnlyTask(), audit_round4::makesUniquePtr35());
+        auto const namedRes = co2::syncWait(namedAll);
+        CHECK(namedRes.has_value());
+        CHECK(std::get<0>(*namedRes).number == 65 and *std::get<1>(*namedRes) == 35);
+
+        workerResumeTlsTag = 5;
+        BareImmovableLvalueAwaiter bareLvalue{73};
+        auto const bareRes = co2::syncWait(bareLvalue);
+        CHECK(bareRes.has_value() and bareRes->value == 73);
+        CHECK(bareRes->tlsAtResume == 5 and bareLvalue.resumes == 1);
+        workerResumeTlsTag = 0;
+    }
+
+    // P2 #4：可隐式构造联合体经 Task<U> + syncWait 返回 42
+    {
+        auto const u = co2::syncWait(returnsImplicitUnionResult());
+        CHECK(u.has_value() and u->number == 42);
+    }
+#endif
+
+    // P2 #2 & 行 37：同型显式移动优先于隐式复制 + 异型 int->R 跳数 <= 5
+    {
+        explicitRampMoves = 0;
+        implicitRampCopies = 0;
+        auto const res = makesExplicitMoveImplicitCopyRamp();
+        CHECK(explicitRampMoves >= 1);
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(implicitRampCopies == 0 and res.tag == 1);
+#else
+        CHECK(res.tag == 1 or res.tag == 2);
+#endif
+
+        heteroIntRampMoves = 0;
+        CHECK(countsHeteroIntRampMoves().value == 14);
+        CHECK(heteroIntRampMoves <= 5);
+    }
+
+    // P2 #3：C++14 失败对象 Derived& -> CopyOnly Base 首步选中可变复制 Base(Base&)
+    {
+        auto const& failed = failsWithDerivedMutableLvalue();
+        CHECK(failed.firstTag == 1);
+    }
+
+#if CO2_HAS_EXCEPTIONS
+    // P2 #6：StrictCopyOnly 子结果取值复制抛出时严格按参数顺序先抛 1（而非 2）
+    {
+        int caught14 = 0;
+        try {
+            static_cast<void>(co2::syncWait(awaitsTwoArmedStrictCopyOnly()));
+        } catch (int const code) {
+            caught14 = code;
+        }
+        CHECK(caught14 == 1);
+
+#if CO2_CPLUSPLUS >= 201703L
+        int caught17 = 0;
+        try {
+            static_cast<void>(co2::syncWait(co2::whenAll(
+                makesArmedStrictCopyOnly(1), makesArmedStrictCopyOnly(2))));
+        } catch (int const code) {
+            caught17 = code;
+        }
+        CHECK(caught17 == 1);
+#endif
+    }
+#endif
+
+    // P2 #8：optional<CopyOnly>::value_or 保持返回类型 T，右值调用命中 && 重载
+    {
+        co2::optional<CopyOnlyChoose> emptyChoose;
+        CHECK(emptyChoose.value_or(40).choose() == 41);
+        CHECK(std::move(emptyChoose).value_or(40).choose() == 41);
+        co2::optional<CopyOnlyChoose> engagedChoose{10};
+        CHECK(engagedChoose.value_or(40).choose() == 11);
+        CHECK(std::move(engagedChoose).value_or(40).choose() == 11);
+
+        co2::optional<CopyOnlyMutRvalueOnly> emptyMutOnly;
+        CHECK(emptyMutOnly.value_or(40).pick() == 45);
+        CHECK(std::move(emptyMutOnly).value_or(40).pick() == 45);
+    }
+
+    // 行 36：内置 const 右值数组零移动 + 仅提供 R(R const&&) 的 const 右值范围产出 13
+    {
+        constArrayElemMoves = 0;
+        std::vector<int> arrOut;
+        for (auto const& elem : yieldsFromConstBuiltInArray())
+            arrOut.push_back(elem.number);
+        CHECK((arrOut == std::vector<int>{21, 21, 21}));
+        CHECK(constArrayElemMoves == 0);
+
+        std::vector<int> constMoveOut;
+        for (int const v : yieldsFromConstRvalueMoveOnlyRange())
+            constMoveOut.push_back(v);
+        CHECK((constMoveOut == std::vector<int>{13}));
+    }
+}
+
+} // namespace audit_round6
+
+// ============================================================================
+// 第六轮修复独立复核（第七轮修复）回归护栏
+// ============================================================================
+namespace audit_round7 {
+
+#if CO2_CPLUSPLUS >= 201703L
+// ---- P2 #1：syncWait(whenAll(Task<CopyOnly>, Task<vector<unique_ptr<int>>>)) ----
+auto makesCopyOnly12() CO2_BEG(co2::Task<CopyOnlyValue>, ()) {
+    CO2_RETURN(CopyOnlyValue{12});
+}
+CO2_END
+
+auto makesUniquePtrVector18() CO2_BEG(co2::Task<std::vector<std::unique_ptr<int>>>, ()) {
+    std::vector<std::unique_ptr<int>> items;
+    items.emplace_back(new int(7));
+    items.emplace_back(new int(11));
+    CO2_RETURN(std::move(items));
+}
+CO2_END
+
+struct ConstRefTupleSink {
+    int sum{};
+    ConstRefTupleSink& operator=(
+        std::tuple<CopyOnlyValue, std::vector<std::unique_ptr<int>>> const& combined) noexcept {
+        sum = std::get<0>(combined).number;
+        for (auto const& ptr : std::get<1>(combined)) sum += *ptr;
+        return *this;
+    }
+};
+
+auto awaitsCopyOnlyAndUniquePtrVectorInParent()
+    CO2_BEG(co2::Task<int>, (), ConstRefTupleSink sink{};) {
+    CO2_AWAIT_SET(sink, co2::whenAll(makesCopyOnly12(), makesUniquePtrVector18()));
+    CO2_RETURN(sink.sum);
+}
+CO2_END
+
+// ---- P3 #2：syncWait 对可移动右值包装器统一转移所有权 ----
+template <class Awaited> struct RvalueWrapperAwaiter {
+    int payload;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    Awaited await_resume() const noexcept;
+};
+
+template <> inline int RvalueWrapperAwaiter<int>::await_resume() const noexcept {
+    return payload;
+}
+
+template <>
+inline audit_round6::ImmovableSyncResult
+RvalueWrapperAwaiter<audit_round6::ImmovableSyncResult>::await_resume() const noexcept {
+    return audit_round6::ImmovableSyncResult{payload, true, false, 0};
+}
+
+template <class Awaited> struct MovableRvalueAwaitableWrapper {
+    int payload;
+    bool movedFrom{false};
+
+    explicit MovableRvalueAwaitableWrapper(int const p) noexcept : payload{p} {}
+    MovableRvalueAwaitableWrapper(MovableRvalueAwaitableWrapper&& other) noexcept
+        : payload{other.payload}, movedFrom{false} {
+        other.movedFrom = true;
+    }
+    MovableRvalueAwaitableWrapper(MovableRvalueAwaitableWrapper const&) = delete;
+
+    RvalueWrapperAwaiter<Awaited> operator_co_await() && noexcept {
+        return RvalueWrapperAwaiter<Awaited>{payload};
+    }
+};
+#endif
+
+// ---- P2 #2：分配失败钩子返回仅前置声明 S&（单 TU 前置声明 + 双 TU 见 explicit_instantiation）----
+struct ForwardDeclaredFailureHook;
+
+struct MovableFromForwardDeclaredFailure {
+    int value{};
+    explicit MovableFromForwardDeclaredFailure(int const v) noexcept : value{v} {}
+    MovableFromForwardDeclaredFailure(ForwardDeclaredFailureHook& src) noexcept;
+    MovableFromForwardDeclaredFailure(MovableFromForwardDeclaredFailure&&) noexcept =
+        default;
+
+    struct promise_type {
+        static void* operator new(std::size_t) noexcept { return nullptr; }
+        static void operator delete(void*) noexcept {}
+        static ForwardDeclaredFailureHook&
+        get_return_object_on_allocation_failure() noexcept;
+        MovableFromForwardDeclaredFailure get_return_object() noexcept {
+            return MovableFromForwardDeclaredFailure{0};
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto failsBeforeHookTypeComplete() CO2_BEG(MovableFromForwardDeclaredFailure, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+struct ForwardDeclaredFailureHook {
+    int number{8};
+};
+
+ForwardDeclaredFailureHook globalForwardDeclaredHook{};
+
+MovableFromForwardDeclaredFailure::MovableFromForwardDeclaredFailure(
+    ForwardDeclaredFailureHook& src) noexcept
+    : value{src.number} {}
+
+ForwardDeclaredFailureHook& MovableFromForwardDeclaredFailure::promise_type::
+    get_return_object_on_allocation_failure() noexcept {
+    return globalForwardDeclaredHook;
+}
+
+// ---- P2 #3：来源只提供 operator T const&() 时，CopyOnly 的结果从它复制 ----
+struct CopyOnlyHolder {
+    int number;
+    explicit CopyOnlyHolder(int const v) noexcept : number{v} {}
+    CopyOnlyHolder(CopyOnlyHolder const&) noexcept = default;
+    CopyOnlyHolder(CopyOnlyHolder&&) = delete;
+};
+
+struct ValidConstRefOnlySource {
+    CopyOnlyHolder cref{22};
+    operator CopyOnlyHolder const&() const noexcept { return cref; }
+};
+
+auto returnsValidConstRefCopyOnly() CO2_BEG(co2::Task<CopyOnlyHolder>, ()) {
+    CO2_RETURN(ValidConstRefOnlySource{});
+}
+CO2_END
+
+// ---- P3 #1：elements_of 支持 explicit R(R const&&) 范围与数组元素 ----
+struct ExplicitConstRvalueRange {
+    int item[1]{13};
+    ExplicitConstRvalueRange() noexcept = default;
+    explicit ExplicitConstRvalueRange(ExplicitConstRvalueRange const&& other) noexcept
+        : item{other.item[0]} {}
+    ExplicitConstRvalueRange(ExplicitConstRvalueRange&&) = delete;
+    ExplicitConstRvalueRange(ExplicitConstRvalueRange const&) = delete;
+
+    int const* begin() const noexcept { return item; }
+    int const* end() const noexcept { return item + 1; }
+};
+
+auto yieldsFromExplicitConstRvalueRange()
+    CO2_BEG(co2::Generator<int>, (), ExplicitConstRvalueRange const range{};) {
+    CO2_YIELD(co2::elements_of(std::move(range)));
+}
+CO2_END
+
+struct ExplicitConstRvalueElem {
+    int value{19};
+    ExplicitConstRvalueElem() noexcept = default;
+    explicit ExplicitConstRvalueElem(ExplicitConstRvalueElem const&& other) noexcept
+        : value{other.value} {}
+    ExplicitConstRvalueElem(ExplicitConstRvalueElem&&) = delete;
+    ExplicitConstRvalueElem(ExplicitConstRvalueElem const&) = delete;
+};
+
+auto yieldsFromExplicitConstRvalueArray()
+    CO2_BEG(co2::Generator<ExplicitConstRvalueElem const&>, (),
+            ExplicitConstRvalueElem const arr[2]{};) {
+    CO2_YIELD(co2::elements_of(std::move(arr)));
+}
+CO2_END
+
+// ---- P3 #3：whenAll 可移动元素 + 尾随 void 在 C++14 -fno-elide-constructors 下的移动次数 ----
+int whenAllMovableMoves = 0;
+
+struct TrackedWhenAllMoveOnly {
+    int value;
+    explicit TrackedWhenAllMoveOnly(int const v) noexcept : value{v} {}
+    TrackedWhenAllMoveOnly(TrackedWhenAllMoveOnly&& other) noexcept
+        : value{other.value} {
+        ++whenAllMovableMoves;
+    }
+    TrackedWhenAllMoveOnly(TrackedWhenAllMoveOnly const&) = delete;
+};
+
+auto makesTrackedWhenAllMoveOnly() CO2_BEG(co2::Task<TrackedWhenAllMoveOnly>, ()) {
+    CO2_RETURN(TrackedWhenAllMoveOnly{29});
+}
+CO2_END
+
+auto noopWhenAllVoidChild() CO2_BEG(co2::Task<void>, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+void independentAuditRoundSevenGuardsHold() {
+#if CO2_CPLUSPLUS >= 201703L
+    // P2 #1：公开同步根 syncWait(whenAll(Task<CopyOnly>, Task<vector<unique_ptr<int>>>))
+    {
+        auto const rvalueSync =
+            co2::syncWait(co2::whenAll(makesCopyOnly12(), makesUniquePtrVector18()));
+        CHECK(rvalueSync.has_value());
+        int sum1 = std::get<0>(*rvalueSync).number;
+        for (auto const& p : std::get<1>(*rvalueSync)) sum1 += *p;
+        CHECK(sum1 == 30);
+
+        auto namedAll = co2::whenAll(makesCopyOnly12(), makesUniquePtrVector18());
+        auto const lvalueSync = co2::syncWait(namedAll);
+        CHECK(lvalueSync.has_value());
+        int sum2 = std::get<0>(*lvalueSync).number;
+        for (auto const& p : std::get<1>(*lvalueSync)) sum2 += *p;
+        CHECK(sum2 == 30);
+
+        auto const parentSum = co2::syncWait(awaitsCopyOnlyAndUniquePtrVectorInParent());
+        CHECK(parentSum.has_value() and *parentSum == 30);
+    }
+
+    // P3 #2：可移动右值 awaitable 包装器在返回 int 与不可移动结果时均转移所有权
+    {
+        MovableRvalueAwaitableWrapper<int> intWrap{31};
+        auto const gotInt = co2::syncWait(std::move(intWrap));
+        CHECK(gotInt.has_value() and *gotInt == 31 and intWrap.movedFrom);
+
+        MovableRvalueAwaitableWrapper<audit_round6::ImmovableSyncResult> immWrap{32};
+        auto const gotImm = co2::syncWait(std::move(immWrap));
+        CHECK(gotImm.has_value() and gotImm->value == 32 and immWrap.movedFrom);
+    }
+#endif
+
+    // P2 #2：前置声明不完整失败来源类型 S&
+    CHECK(failsBeforeHookTypeComplete().value == 8);
+
+    // P2 #3：唯一合法 const& 转换正例通过公开根返回 22
+    {
+        auto const ok = co2::syncWait(returnsValidConstRefCopyOnly());
+        CHECK(ok.has_value() and ok->number == 22);
+    }
+
+    // P3 #1：explicit R(R const&&) 范围与内置 const 数组元素
+    {
+        std::vector<int> rangeOut;
+        for (int const v : yieldsFromExplicitConstRvalueRange()) rangeOut.push_back(v);
+        CHECK((rangeOut == std::vector<int>{13}));
+
+        std::vector<int> arrOut;
+        for (auto const& e : yieldsFromExplicitConstRvalueArray())
+            arrOut.push_back(e.value);
+        CHECK((arrOut == std::vector<int>{19, 19}));
+    }
+
+    // P3 #3：whenAll 可移动结果 + 尾随 void 移动次数不劣化（直接驱动 <= 9，C++17+ <= 3）
+    {
+        whenAllMovableMoves = 0;
+        auto awaiter =
+            co2::whenAll(makesTrackedWhenAllMoveOnly(), noopWhenAllVoidChild());
+        co2::detail::SyncWaitState state;
+        co2::detail::SyncWaitCompletion completion{state};
+        if (not awaiter.await_ready()) {
+            if (awaiter.await_suspend(completion.handle())) state.wait();
+        }
+        auto const res = awaiter.await_resume();
+        CHECK(std::get<0>(res).value == 29);
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(whenAllMovableMoves <= 4); // 默认 C++17 为 3，-fno-elide-constructors 禁 NRVO 为 4
+#else
+        // C++14 默认为 3。-fno-elide-constructors 为 9：除 return_value 与取值各一次外，从
+        // takeValueImpl 到这里的每一层按值返回都多一次，GCC 13 与 Clang 18 实测相同。
+        CHECK(whenAllMovableMoves <= 9);
+#endif
+    }
+}
+
+} // namespace audit_round7
+
 } // namespace
 
 int main() {
@@ -2693,5 +4770,11 @@ int main() {
     elementsOfFindsAdlBeginAndSupportsNonDefaultSentinelIterators();
     optionalAndResultStorageHandleExplicitSfinacAndDerivedAliasing();
     protocolHardeningHolds();
+    reviewRoundFiveGuardsHold();
+    adversarialRoundThreeGuardsHold();
+    audit_round4::independentAuditRoundFourGuardsHold();
+    audit_round5::independentAuditRoundFiveGuardsHold();
+    audit_round6::independentAuditRoundSixGuardsHold();
+    audit_round7::independentAuditRoundSevenGuardsHold();
     std::cout << "regression guard tests passed\n";
 }

@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "co2/config.hpp"
+#include "co2/detail/value_traits.hpp"
 
 namespace co2 {
 namespace detail {
@@ -28,17 +29,18 @@ template <class T> struct ResultStorage {
   private:
     // 与 optional 同形：T 删除了移动构造但可复制时退回复制；已有值赋值写回存储时，
     // 移动可能抛而复制不抛则改用复制，避免目标丢失原值。
-    using MoveSource = typename std::conditional<std::is_move_constructible<T>::value,
+    using MoveSource = typename std::conditional<CanMoveConstruct<T>::value,
                                                  T&&, T const&>::type;
 
     using Relocatable =
-        std::integral_constant<bool, std::is_move_constructible<T>::value ||
+        std::integral_constant<bool, CanMoveConstruct<T>::value ||
                                          std::is_copy_constructible<T>::value>;
 
     using CommitSource = typename std::conditional<
-        not std::is_nothrow_move_constructible<T>::value &&
+        not(CanMoveConstruct<T>::value &&
+            std::is_nothrow_move_constructible<T>::value) &&
             (std::is_nothrow_copy_constructible<T>::value ||
-             not std::is_move_constructible<T>::value),
+             not CanMoveConstruct<T>::value),
         T const&, T&&>::type;
 
   public:
@@ -70,7 +72,7 @@ template <class T> struct ResultStorage {
     // 让 `CO2_AWAIT_SET(storage, awaiter)` 能把 await_resume() 的返回值直接构造进来。
     // 已有值时先构造替换对象再销毁旧值：value 可能引用本存储里的值（自别名）。
     template <class U = T,
-              class = typename std::enable_if<std::is_move_constructible<U>::value>::type>
+              class = typename std::enable_if<CanMoveConstruct<U>::value>::type>
     ResultStorage& operator=(T&& value) {
         if (not engaged) {
             emplace(std::move(value));
@@ -143,7 +145,7 @@ template <class T> struct ResultStorage {
     // 返回值直接物化，无需移动）。
     T take() {
         assert(engaged);
-        return takeImpl(std::is_move_constructible<T>{});
+        return takeImpl(CanMoveConstruct<T>{});
     }
 
     void reset() noexcept {
@@ -175,7 +177,7 @@ template <class T> struct ResultStorage {
         return result;
     }
 
-    T takeImpl(std::false_type) {
+    TakenValue<T> takeImpl(std::false_type) {
         T const result(get());
         reset();
         return result;

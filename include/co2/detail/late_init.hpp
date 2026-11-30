@@ -12,7 +12,10 @@ namespace detail {
 // 稍后就地构造一次的载荷，载荷本身可以不可移动（如 stop_callback）。持有者只允许在
 // 载荷尚未构造时被移动——awaiter 被移进帧的 awaiter 槽发生在启动之前，正是这种情形。
 template <class T> struct LateInit {
-    static_assert(std::is_object<T>::value, "LateInit<T> requires an object type");
+    static_assert(std::is_object<T>::value && not std::is_array<T>::value,
+                  "LateInit<T> requires a non-array object type");
+    static_assert(not std::is_const<T>::value && not std::is_volatile<T>::value,
+                  "LateInit<T> cannot hold cv-qualified objects");
 
     LateInit() noexcept = default;
 

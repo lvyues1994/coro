@@ -129,10 +129,7 @@ template <class T> struct JoinAwaiter {
         return true;
     }
 
-    T await_resume() {
-        JoinConsumerRelease release{state};
-        return TaskAccess::takeResultOf(frame);
-    }
+    T await_resume() { return take(); }
 
     // 被 spawn 的 Task 出错或已停止：等待它的协程以同样的结果结束。
     Completion await_completion() noexcept {
@@ -143,6 +140,14 @@ template <class T> struct JoinAwaiter {
         }
         return completion;
     }
+
+  private:
+    TakenValue<T> take() {
+        JoinConsumerRelease release{state};
+        return TaskAccess::takeForwardedResultOf(frame);
+    }
+
+    friend struct ::co2::JoinHandle<T>;
 };
 
 } // namespace detail
@@ -211,7 +216,7 @@ template <class T> struct JoinHandle {
         return awaiter().await_suspend(awaiting);
     }
 
-    T await_resume() { return awaiter().await_resume(); }
+    T await_resume() { return awaiter().take(); }
 
     Completion await_completion() noexcept { return awaiter().await_completion(); }
 

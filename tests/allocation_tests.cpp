@@ -104,6 +104,20 @@ void generatorIterationDoesNotAllocate() {
     CHECK(total == 10000L * 9999L / 2L);
 }
 
+auto yieldsNestedGeneratorRvalueRef(co2::Generator<int>&& inner)
+    CO2_BEG(co2::Generator<int>, (inner)) {
+    CO2_YIELD((co2::detail::ElementsOf<co2::Generator<int>&&>{std::move(inner)}));
+}
+CO2_END
+
+void elementsOfRvalueGeneratorAdoptsDirectlyWithoutWrapperFrame() {
+    auto inner = counting(5);
+    auto outer = yieldsNestedGeneratorRvalueRef(std::move(inner));
+    int sum = 0;
+    CHECK_ALLOCATIONS(0, for (auto value : outer) sum += value);
+    CHECK(sum == 10);
+}
+
 auto leaf(int v) CO2_BEG(co2::Task<int>, (v)) { CO2_RETURN(v); }
 CO2_END
 
@@ -119,10 +133,25 @@ void taskCreationIsExactlyOneAllocationPerFrame() {
     CHECK_ALLOCATIONS(2, CHECK(co2::syncWait(awaitsLeaf(2)) == 2));
 }
 
+auto movesSelfOwner(co2::Task<int>& source, co2::Task<int>& dest, int value)
+    CO2_BEG(co2::Task<int>, (source, dest, value)) {
+    dest = std::move(source);
+    CO2_RETURN(value);
+}
+CO2_END
+
 void syncWaitOfAsResultTaskAddsNoFrame() {
     // 只有 Task 自己的帧。syncWait(awaitable) 的通用重载会为非 Task 的 awaitable 再包
-    // 一层协程；asResult(Task) 有专门的重载，直接读 Task 的结果。
+    // 一层协程；asResult(Task) 有专门的重载，直接读 Task 的结果（左值与右值 Task 相同）。
     CHECK_ALLOCATIONS(1, CHECK(co2::syncWait(co2::asResult(leaf(2)))->value() == 2));
+    auto lvalueTask = leaf(3);
+    CHECK_ALLOCATIONS(0, CHECK(co2::syncWait(co2::asResult(lvalueTask))->value() == 3));
+    co2::Task<int> source;
+    co2::Task<int> dest;
+    source = movesSelfOwner(source, dest, 42);
+    CHECK_ALLOCATIONS(0, CHECK(co2::syncWait(co2::asResult(source))->value() == 42));
+    CHECK(not static_cast<bool>(source));
+    CHECK(static_cast<bool>(dest));
 }
 
 auto hops(co2::Scheduler& scheduler, int count)
@@ -329,6 +358,18 @@ auto countingTask(int limit) CO2_BEG(co2::Task<int>, (limit), int index{};) {
 }
 CO2_END
 
+auto yieldsWideLvalue(WideResult& item)
+    CO2_BEG(co2::Generator<WideResult&>, (item)) {
+    CO2_YIELD(item);
+}
+CO2_END
+
+auto yieldsWideConstLvalue(WideResult const& item)
+    CO2_BEG(co2::Generator<WideResult const&>, (item)) {
+    CO2_YIELD(item);
+}
+CO2_END
+
 void framesCarryNoUnusedFixedOverhead() {
     auto tag = 0;
     auto const defaultBytes = bytesAllocatedBy([] { auto task = leaf(1); });
@@ -346,6 +387,15 @@ void framesCarryNoUnusedFixedOverhead() {
     auto const generatorBytes = bytesAllocatedBy([] { auto generator = counting(1); });
     auto const taskBytes = bytesAllocatedBy([] { auto task = countingTask(1); });
     CHECK(generatorBytes < taskBytes);
+
+    // 非 const 左值引用生成器只保存元素指针，不在帧内为元素预留 ResultStorage。
+    WideResult wide{};
+    auto const wideLvalueGeneratorBytes =
+        bytesAllocatedBy([&] { auto generator = yieldsWideLvalue(wide); });
+    auto const wideConstLvalueGeneratorBytes =
+        bytesAllocatedBy([&] { auto generator = yieldsWideConstLvalue(wide); });
+    CHECK(wideLvalueGeneratorBytes < wideConstLvalueGeneratorBytes);
+    CHECK(wideLvalueGeneratorBytes <= generatorBytes);
 
 #if defined(__x86_64__) && defined(__GLIBCXX__)
     // 具体数字只在这个 ABI 上钉住：防止帧在不知不觉中变大。
@@ -418,6 +468,43 @@ void anOverAlignedAwaiterAlwaysReturnsItsBlock() {
 #endif
 }
 
+#if CO2_CPLUSPLUS >= 201703L
+struct ImmovableAllocPayload {
+    int value;
+    bool frameAliveAtResume;
+    explicit ImmovableAllocPayload(int const v, bool const alive) noexcept
+        : value{v}, frameAliveAtResume{alive} {}
+    ImmovableAllocPayload(ImmovableAllocPayload const&) = delete;
+    ImmovableAllocPayload(ImmovableAllocPayload&&) = delete;
+    ImmovableAllocPayload& operator=(ImmovableAllocPayload const&) = delete;
+    ImmovableAllocPayload& operator=(ImmovableAllocPayload&&) = delete;
+};
+
+struct ImmovableAllocProbeAwaiter {
+    long deallocationsAtSuspend{};
+
+    bool await_ready() const noexcept { return false; }
+
+    bool await_suspend(co2::coroutine_handle<>) noexcept {
+        deallocationsAtSuspend = deallocationsSoFar();
+        return false;
+    }
+
+    ImmovableAllocPayload await_resume() const noexcept {
+        return ImmovableAllocPayload{42, deallocationsSoFar() == deallocationsAtSuspend};
+    }
+};
+
+void syncWaitOfImmovableResultKeepsFrameAliveDuringResumeWithOneAllocation() {
+    auto const deallocationsBefore = deallocationsSoFar();
+    CHECK_ALLOCATIONS(1, {
+        auto const got = co2::syncWait(ImmovableAllocProbeAwaiter{});
+        CHECK(got.has_value() && got->value == 42 && got->frameAliveAtResume);
+    });
+    CHECK(deallocationsSoFar() - deallocationsBefore == 1);
+}
+#endif
+
 } // namespace
 
 // 计数的全局 operator new/delete。
@@ -466,6 +553,7 @@ int main() {
         }
     }
     generatorIterationDoesNotAllocate();
+    elementsOfRvalueGeneratorAdoptsDirectlyWithoutWrapperFrame();
     taskCreationIsExactlyOneAllocationPerFrame();
     syncWaitOfAsResultTaskAddsNoFrame();
     manualExecutorHopsDoNotAllocateInSteadyState();
@@ -480,6 +568,9 @@ int main() {
     framesCarryNoUnusedFixedOverhead();
     anOverAlignedAwaiterAlwaysReturnsItsBlock();
     spawnIsTwoAllocationsBeyondTheFrame();
+#if CO2_CPLUSPLUS >= 201703L
+    syncWaitOfImmovableResultKeepsFrameAliveDuringResumeWithOneAllocation();
+#endif
     return 0;
 }
 

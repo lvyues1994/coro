@@ -1,10 +1,16 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <type_traits>
 
+#include "co2/config.hpp"
 #include "co2/contract.hpp"
+
+#if CO2_CPLUSPLUS >= 202002L
+#include <compare>
+#endif
 
 // co2 核心：与 C++20 [coroutine.handle] 同形的非拥有句柄。
 //
@@ -35,6 +41,8 @@ struct FrameHeader {
     FrameState state;
 };
 
+struct FrameAddressTag {};
+
 struct HandleAccess;
 
 } // namespace detail
@@ -48,15 +56,16 @@ template <> struct coroutine_handle<void> {
         return *this;
     }
 
-    void* address() const noexcept { return frame; }
+    constexpr void* address() const noexcept { return frame; }
 
-    static coroutine_handle from_address(void* const address) noexcept {
-        auto handle = coroutine_handle{};
-        handle.frame = static_cast<detail::FrameHeader*>(address);
-        return handle;
+    static constexpr coroutine_handle from_address(void* const address) noexcept {
+        return address == nullptr
+                   ? coroutine_handle{}
+                   : coroutine_handle{detail::FrameAddressTag{},
+                                      static_cast<detail::FrameHeader*>(address)};
     }
 
-    explicit operator bool() const noexcept { return frame != nullptr; }
+    constexpr explicit operator bool() const noexcept { return frame != nullptr; }
 
     // 前置条件：句柄非空。
     bool done() const noexcept {
@@ -89,17 +98,49 @@ template <> struct coroutine_handle<void> {
         frame->destroy(frame);
     }
 
-    friend bool operator==(coroutine_handle const left,
-                           coroutine_handle const right) noexcept {
+    friend constexpr bool operator==(coroutine_handle const left,
+                                     coroutine_handle const right) noexcept {
         return left.frame == right.frame;
     }
 
-    friend bool operator!=(coroutine_handle const left,
-                           coroutine_handle const right) noexcept {
+    friend constexpr bool operator!=(coroutine_handle const left,
+                                     coroutine_handle const right) noexcept {
         return not(left == right);
     }
 
+    friend constexpr bool operator<(coroutine_handle const left,
+                                    coroutine_handle const right) noexcept {
+        return std::less<void const*>{}(left.frame, right.frame);
+    }
+
+    friend constexpr bool operator>(coroutine_handle const left,
+                                    coroutine_handle const right) noexcept {
+        return right < left;
+    }
+
+    friend constexpr bool operator<=(coroutine_handle const left,
+                                     coroutine_handle const right) noexcept {
+        return not(right < left);
+    }
+
+    friend constexpr bool operator>=(coroutine_handle const left,
+                                     coroutine_handle const right) noexcept {
+        return not(left < right);
+    }
+
+#if CO2_CPLUSPLUS >= 202002L && defined(__cpp_lib_three_way_comparison) && \
+    __cpp_lib_three_way_comparison >= 201907L
+    friend constexpr std::strong_ordering
+    operator<=>(coroutine_handle const left, coroutine_handle const right) noexcept {
+        return std::compare_three_way{}(left.frame, right.frame);
+    }
+#endif
+
   protected:
+    constexpr coroutine_handle(detail::FrameAddressTag,
+                               detail::FrameHeader* const frame_) noexcept
+        : frame{frame_} {}
+
     detail::FrameHeader* frame{};
 
     friend struct detail::HandleAccess;
@@ -148,15 +189,18 @@ template <class Promise> struct FramePrefix {
 };
 
 template <class Promise> Promise& promiseOf(FrameHeader* const header) noexcept {
-    static_assert(std::is_standard_layout<FramePrefix<Promise>>::value,
+    using Plain = typename std::remove_cv<Promise>::type;
+    static_assert(std::is_standard_layout<FramePrefix<Plain>>::value,
                   "FramePrefix must stay standard-layout");
-    auto* const prefix = reinterpret_cast<FramePrefix<Promise>*>(header);
+    auto* const prefix = reinterpret_cast<FramePrefix<Plain>*>(header);
     return prefix->promise.get();
 }
 
 template <class Promise> FrameHeader* headerOfPromise(Promise& promise) noexcept {
-    auto* const bytes = reinterpret_cast<unsigned char*>(std::addressof(promise)) -
-                        offsetof(FramePrefix<Promise>, promise);
+    using Plain = typename std::remove_cv<Promise>::type;
+    auto& plain = const_cast<Plain&>(promise);
+    auto* const bytes = reinterpret_cast<unsigned char*>(std::addressof(plain)) -
+                        offsetof(FramePrefix<Plain>, promise);
     return reinterpret_cast<FrameHeader*>(bytes);
 }
 
@@ -177,10 +221,11 @@ template <class Promise> struct coroutine_handle : coroutine_handle<void> {
         return *this;
     }
 
-    static coroutine_handle from_address(void* const address) noexcept {
-        auto handle = coroutine_handle{};
-        handle.frame = static_cast<detail::FrameHeader*>(address);
-        return handle;
+    static constexpr coroutine_handle from_address(void* const address) noexcept {
+        return address == nullptr
+                   ? coroutine_handle{}
+                   : coroutine_handle{detail::FrameAddressTag{},
+                                      static_cast<detail::FrameHeader*>(address)};
     }
 
     static coroutine_handle from_promise(Promise& promise) noexcept {
@@ -191,18 +236,23 @@ template <class Promise> struct coroutine_handle : coroutine_handle<void> {
         CO2_CONTRACT_CHECK(this->frame != nullptr);
         return detail::promiseOf<Promise>(this->frame);
     }
+
+  private:
+    constexpr coroutine_handle(detail::FrameAddressTag const tag,
+                               detail::FrameHeader* const frame_) noexcept
+        : coroutine_handle<void>{tag, frame_} {}
 };
 
 struct suspend_always {
-    bool await_ready() const noexcept { return false; }
-    void await_suspend(coroutine_handle<>) const noexcept {}
-    void await_resume() const noexcept {}
+    constexpr bool await_ready() const noexcept { return false; }
+    constexpr void await_suspend(coroutine_handle<>) const noexcept {}
+    constexpr void await_resume() const noexcept {}
 };
 
 struct suspend_never {
-    bool await_ready() const noexcept { return true; }
-    void await_suspend(coroutine_handle<>) const noexcept {}
-    void await_resume() const noexcept {}
+    constexpr bool await_ready() const noexcept { return true; }
+    constexpr void await_suspend(coroutine_handle<>) const noexcept {}
+    constexpr void await_resume() const noexcept {}
 };
 
 namespace detail {
@@ -227,3 +277,13 @@ template <class Return, class = void> struct coroutine_traits {
 };
 
 } // namespace co2
+
+namespace std {
+
+template <class Promise> struct hash<::co2::coroutine_handle<Promise>> {
+    std::size_t operator()(::co2::coroutine_handle<Promise> const handle) const noexcept {
+        return std::hash<void*>{}(handle.address());
+    }
+};
+
+} // namespace std

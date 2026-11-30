@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "co2/coroutine_handle.hpp"
+#include "co2/detail/value_traits.hpp"
 
 // [expr.await] 的库内实现：operator co_await 查找、await_transform、以及按
 // await_suspend 返回类型分派的挂起。
@@ -80,8 +81,9 @@ auto getAwaiter(Awaitable&& awaitable)
 template <class Awaiter> struct AwaiterRef {
     explicit AwaiterRef(Awaiter& awaiter) noexcept : target{std::addressof(awaiter)} {}
 
-    auto await_ready() -> decltype(std::declval<Awaiter&>().await_ready()) {
-        return target->await_ready();
+    auto await_ready()
+        -> decltype(static_cast<bool>(std::declval<Awaiter&>().await_ready())) {
+        return static_cast<bool>(target->await_ready());
     }
 
     template <class Handle>
@@ -91,7 +93,8 @@ template <class Awaiter> struct AwaiterRef {
     }
 
     auto await_resume() -> decltype(std::declval<Awaiter&>().await_resume()) {
-        return target->await_resume();
+        using Result = decltype(std::declval<Awaiter&>().await_resume());
+        return ForwardAwaitResume<Result>::call(*target);
     }
 
     // 可选成员也要转发：没有它，按左值等待的 awaiter 会悄悄丢掉"出错 / 已停止"这两种
@@ -215,14 +218,27 @@ template <class Target> struct SuspendKind<coroutine_handle<Target>> {
     }
 };
 
+// C++20 [expr.await]/5.1：await_suspend 返回 void、bool 或（可带顶层 const 的）
+// coroutine_handle<Z>。类类型纯右值保留顶层 const（GCC / Clang 均接受
+// coroutine_handle<Z> const，而拒绝引用、volatile 句柄与 cv void）。
+template <class Raw>
+using NormalizedSuspendResult =
+    typename std::conditional<std::is_void<Raw>::value, Raw,
+                              typename std::remove_const<Raw>::type>::type;
+
+template <class Raw, class Normalized = NormalizedSuspendResult<Raw>>
+struct IsValidSuspendResult
+    : std::integral_constant<bool, std::is_same<Raw, void>::value ||
+                                       std::is_same<Raw, bool>::value ||
+                                       IsCoroutineHandle<Normalized>::value> {};
+
 // 调用 await_suspend 并解释其返回值。返回类型只能是 void、bool 或 coroutine_handle<Z>。
 template <class Awaiter, class Promise>
 SuspendOutcome suspendWith(Awaiter& awaiter, coroutine_handle<Promise> const handle) {
-    using Result = decltype(awaiter.await_suspend(handle));
-    static_assert(std::is_void<Result>::value || std::is_same<Result, bool>::value ||
-                      IsCoroutineHandle<Result>::value,
+    using RawResult = decltype(awaiter.await_suspend(handle));
+    static_assert(IsValidSuspendResult<RawResult>::value,
                   "await_suspend must return void, bool, or coroutine_handle<Z>");
-    return SuspendKind<Result>::apply(awaiter, handle);
+    return SuspendKind<NormalizedSuspendResult<RawResult>>::apply(awaiter, handle);
 }
 
 } // namespace detail

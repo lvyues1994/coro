@@ -47,6 +47,21 @@ void assignDerivedWhenComplete(co2::optional<CrossTuBaseOwner>& owner,
     owner = child;
 }
 
+struct CrossTuIncompleteFailureSource {
+    int code{8};
+};
+
+CrossTuIncompleteFailureSource globalCrossTuIncompleteFailureSource{};
+
+MovableFromIncompleteFailureReturn::MovableFromIncompleteFailureReturn(
+    CrossTuIncompleteFailureSource& src) noexcept
+    : value{src.code} {}
+
+CrossTuIncompleteFailureSource& MovableFromIncompleteFailureReturn::promise_type::
+    get_return_object_on_allocation_failure() noexcept {
+    return globalCrossTuIncompleteFailureSource;
+}
+
 } // namespace explicit_inst_test
 
 int main() {
@@ -91,6 +106,8 @@ int main() {
     co2::optional<CrossTuBaseOwner> ownerB{CrossTuBaseOwner{2, std::move(childB)}};
     assignDerivedWhenComplete(ownerB, *rawB);
     if (not ownerB.has_value() || ownerB->value != 62) return EXIT_FAILURE;
+
+    if (failsWithIncompleteHookInOtherTu().value != 8) return EXIT_FAILURE;
 
     std::cout << "explicit instantiation and cross-TU tests passed\n";
     return 0;

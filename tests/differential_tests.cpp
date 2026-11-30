@@ -842,6 +842,98 @@ EventLog runStdProxyAndHeterogeneous() {
     return log;
 }
 
+// ---------------------------------------------------------------------------
+// 场景 16：转发引用参数在协程体内的 decltype(x) / decltype((x)) 与返回 const 句柄的
+// await_suspend（[expr.await]/5.1）。
+//
+// 这里单独用默认构造的 promise，而不走 trace::PromiseBase(EventLog&, bool, Rest&...)：
+// [dcl.fct.def.coroutine]/5.7 规定传给 promise 构造函数的实参一律是左值（co2 与 Clang 遵此
+// 匹配 Rest&...），但 GCC 13/14 在参数声明为 T&& 时会把该参数按右值参与重载决议，落回默认
+// 构造。
+
+template <class Lib> struct ForwardingTask {
+    struct promise_type {
+        using Handle = typename Lib::template Handle<promise_type>;
+        int result{-1};
+        ForwardingTask get_return_object() noexcept {
+            return ForwardingTask{Handle::from_promise(*this)};
+        }
+        typename Lib::SuspendNever initial_suspend() noexcept { return {}; }
+        typename Lib::SuspendAlways final_suspend() noexcept { return {}; }
+        void return_value(int const v) noexcept { result = v; }
+        void unhandled_exception() noexcept {}
+    };
+
+    typename Lib::template Handle<promise_type> handle;
+    explicit ForwardingTask(typename Lib::template Handle<promise_type> h) noexcept
+        : handle{h} {}
+    ForwardingTask(ForwardingTask&& other) noexcept : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    ForwardingTask(ForwardingTask const&) = delete;
+    ForwardingTask& operator=(ForwardingTask const&) = delete;
+    ForwardingTask& operator=(ForwardingTask&&) = delete;
+    ~ForwardingTask() {
+        if (handle) handle.destroy();
+    }
+};
+
+template <class Lib> struct ConstHandleResumeSelf {
+    EventLog* log;
+    bool await_ready() const noexcept { return false; }
+    typename Lib::template Handle<> const
+    await_suspend(typename Lib::template Handle<> const h) const noexcept {
+        log->add("const handle await_suspend");
+        return h;
+    }
+    void await_resume() const noexcept { log->add("const handle await_resume"); }
+};
+
+void recordValueCategory(EventLog& log, Tracked&) { log.add("observed as lvalue"); }
+void recordValueCategory(EventLog& log, Tracked&&) { log.add("observed as rvalue"); }
+
+template <class T>
+auto co2ForwardingAndConstHandle(EventLog& log, T&& item)
+    CO2_BEG(ForwardingTask<Co2Lib>, (log, item)) {
+    static_assert(std::is_same<decltype(item), T&&>::value,
+                  "decltype(item) must match the parameter reference type");
+    static_assert(
+        std::is_same<decltype((item)), typename std::remove_reference<T>::type&>::value,
+        "parenthesized id-expression must remain an lvalue");
+    recordValueCategory(log, item);
+    CO2_AWAIT((ConstHandleResumeSelf<Co2Lib>{&log}));
+    recordValueCategory(log, std::forward<decltype(item)>(item));
+    CO2_RETURN(16);
+}
+CO2_END
+
+template <class T>
+ForwardingTask<StdLib> stdForwardingAndConstHandle(EventLog& log, T&& item) {
+    static_assert(std::is_same<decltype(item), T&&>::value,
+                  "decltype(item) must match the parameter reference type");
+    static_assert(
+        std::is_same<decltype((item)), typename std::remove_reference<T>::type&>::value,
+        "parenthesized id-expression must remain an lvalue");
+    recordValueCategory(log, item);
+    co_await ConstHandleResumeSelf<StdLib>{&log};
+    recordValueCategory(log, std::forward<decltype(item)>(item));
+    co_return 16;
+}
+
+template <class Make> EventLog runForwardingAndConstHandle(Make make) {
+    EventLog log;
+    {
+        auto rvalTask = make(log, Tracked{log, "rval"});
+        log.add("rval result " + trace::intToString(rvalTask.handle.promise().result));
+    }
+    {
+        Tracked lval{log, "lval"};
+        auto lvalTask = make(log, lval);
+        log.add("lval result " + trace::intToString(lvalTask.handle.promise().result));
+    }
+    return log;
+}
+
 } // namespace
 
 int main() {
@@ -887,6 +979,13 @@ int main() {
             runCo2MemberTicket(), runStdMemberTicket());
     compare("proxy reference return and heterogeneous immovable return",
             runCo2ProxyAndHeterogeneous(), runStdProxyAndHeterogeneous());
+    compare("forwarding parameter decltype and const coroutine_handle await_suspend",
+            runForwardingAndConstHandle([](EventLog& log, auto&& x) {
+                return co2ForwardingAndConstHandle(log, std::forward<decltype(x)>(x));
+            }),
+            runForwardingAndConstHandle([](EventLog& log, auto&& x) {
+                return stdForwardingAndConstHandle(log, std::forward<decltype(x)>(x));
+            }));
 }
 
 // 库自己的 promise 类型不能被协程的参数构造。它们若是聚合类型，C++20 起第一个参数只要能

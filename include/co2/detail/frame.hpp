@@ -14,6 +14,7 @@
 #include "co2/detail/await_slot.hpp"
 #include "co2/detail/awaitable.hpp"
 #include "co2/detail/over_aligned.hpp"
+#include "co2/detail/value_traits.hpp"
 
 // 帧的恢复/收尾路径把状态机（Body::operator()）内联进来后，MSVC 会把 co_return 之后的
 // 收尾判成不可达并报到本文件的行号上；C4702 以函数开括号处的状态为准，见 config.hpp。
@@ -461,6 +462,11 @@ template <class T> struct CapturedParam<T&&, true> {
     CapturedParam& operator=(CapturedParam const&) = delete;
 };
 
+// Body 里的参数成员类型：值参数与左值引用参数以左值引用借用帧内副本；右值引用参数保持
+// T&&，使协程体内的 decltype(param) 与原生 C++20 协程一致（具名右值引用在表达式中仍为左值）。
+template <class T> struct BodyParamRef { using type = T&; };
+template <class T> struct BodyParamRef<T&&> { using type = T&&; };
+
 // ---- 分配：promise 的 operator new / operator delete /
 // get_return_object_on_allocation_failure ----
 
@@ -828,9 +834,77 @@ void driveInitialSuspend(CoroutineFrame<Promise, Params, Body, Allocator>& frame
 //     或自销毁帧释放后再访问代理）；
 //   - 对象返回类型：在 initial_suspend 前保存 getter 的返回值，数组和函数衰变为指针，
 //     其余对象保留原有的 cv 限定。挂起处理结束后，从副本直接构造 Return，优先尝试右值。
+enum class RampKind {
+    voidReturn,
+    reference,
+    direct,
+    copySnapshotOnly,
+    c14CopyReturnOnly,
+    c14CopySnapshotAndReturn
+};
+
+template <class Return, class Promise, bool IsVoid = std::is_void<Return>::value,
+          bool IsRef = std::is_reference<Return>::value>
+struct SelectRampKind {
+    using Stored = void;
+    static constexpr RampKind value = RampKind::voidReturn;
+};
+
+template <class Return, class Promise>
+struct SelectRampKind<Return, Promise, false, true> {
+    using Stored = void;
+    static constexpr RampKind value = RampKind::reference;
+};
+
+template <class Return, class Promise>
+struct SelectRampKind<Return, Promise, false, false> {
+    using GetterResult = decltype(std::declval<Promise&>().get_return_object());
+    using Object = typename std::remove_reference<GetterResult>::type;
+    using Stored = typename std::conditional<
+        std::is_array<Object>::value, typename std::remove_extent<Object>::type*,
+        typename std::conditional<std::is_function<Object>::value, Object*,
+                                  Object>::type>::type;
+    using PlainStored = typename std::remove_cv<Stored>::type;
+    using PlainReturn = typename std::remove_cv<Return>::type;
+
+#if CO2_CPLUSPLUS >= 201703L
+    static constexpr bool copySnapshot =
+        std::is_rvalue_reference<GetterResult>::value &&
+        not CanDirectConstructFrom<Stored, GetterResult>::value &&
+        std::is_constructible<Stored, PlainStored const&>::value;
+    static constexpr RampKind value =
+        copySnapshot ? RampKind::copySnapshotOnly : RampKind::direct;
+#else
+    static constexpr bool copySnapshot =
+        not std::is_lvalue_reference<GetterResult>::value &&
+        not CanDirectConstructFrom<Stored, GetterResult>::value &&
+        std::is_constructible<Stored, PlainStored const&>::value;
+    static constexpr bool copyReturn = IsCopyOnly<PlainReturn>::value;
+    static constexpr RampKind value =
+        copySnapshot ? (copyReturn ? RampKind::c14CopySnapshotAndReturn
+                                   : RampKind::copySnapshotOnly)
+                     : (copyReturn ? RampKind::c14CopyReturnOnly : RampKind::direct);
+#endif
+};
+
+template <class Return, class Stored>
+using SelectRampSource = typename std::conditional<
+    CanDirectConstructFrom<Return, Stored&&>::value, Stored&&,
+    typename std::conditional<std::is_constructible<Return, Stored&>::value, Stored&,
+                              Stored const&>::type>::type;
+
 template <class Return, class Promise, class Params, class Body, class Allocator>
-Return runRampNonVoid(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
-                      Promise& promise, FrameHeader*& guardHeader, std::true_type) {
+void runRampByKind(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                   Promise& promise, FrameHeader*& guardHeader,
+                   std::integral_constant<RampKind, RampKind::voidReturn>) {
+    promise.get_return_object();
+    ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
+}
+
+template <class Return, class Promise, class Params, class Body, class Allocator>
+Return runRampByKind(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                     Promise& promise, FrameHeader*& guardHeader,
+                     std::integral_constant<RampKind, RampKind::reference>) {
     Return bound = promise.get_return_object();
     auto* const returned = std::addressof(bound);
     ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
@@ -838,38 +912,65 @@ Return runRampNonVoid(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
 }
 
 template <class Return, class Promise, class Params, class Body, class Allocator>
-Return runRampNonVoid(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
-                      Promise& promise, FrameHeader*& guardHeader, std::false_type) {
-    using Object = typename std::remove_reference<decltype(promise.get_return_object())>::type;
-    using Stored = typename std::conditional<
-        std::is_array<Object>::value or std::is_function<Object>::value,
-        typename std::decay<Object>::type, Object>::type;
+Return runRampByKind(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                     Promise& promise, FrameHeader*& guardHeader,
+                     std::integral_constant<RampKind, RampKind::direct>) {
+    using Stored = typename SelectRampKind<Return, Promise>::Stored;
+    using Source = SelectRampSource<Return, Stored>;
     Stored returned(promise.get_return_object());
     ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
-    using Source = typename std::conditional<
-        std::is_constructible<Return, Stored&&>::value, Stored&&,
-        typename std::conditional<std::is_constructible<Return, Stored&>::value,
-                                  Stored&, Stored const&>::type>::type;
     return Return(static_cast<Source>(returned));
 }
 
 template <class Return, class Promise, class Params, class Body, class Allocator>
-void runRampDispatch(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
-                     Promise& promise, FrameHeader*& guardHeader, std::true_type) {
-    promise.get_return_object();
+Return runRampByKind(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                     Promise& promise, FrameHeader*& guardHeader,
+                     std::integral_constant<RampKind, RampKind::copySnapshotOnly>) {
+    using Stored = typename SelectRampKind<Return, Promise>::Stored;
+    using PlainStored = typename std::remove_cv<Stored>::type;
+    using Source = SelectRampSource<Return, Stored>;
+    PlainStored const& boundGetter = promise.get_return_object();
+    Stored returned(boundGetter);
     ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
+    return Return(static_cast<Source>(returned));
+}
+
+#if CO2_CPLUSPLUS < 201703L
+template <class Return, class Promise, class Params, class Body, class Allocator>
+TakenValue<Return>
+runRampByKind(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise& promise,
+              FrameHeader*& guardHeader,
+              std::integral_constant<RampKind, RampKind::c14CopyReturnOnly>) {
+    using Stored = typename SelectRampKind<Return, Promise>::Stored;
+    using PlainReturn = typename std::remove_cv<Return>::type;
+    using Source = SelectRampSource<Return, Stored>;
+    Stored returned(promise.get_return_object());
+    ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
+    PlainReturn const result(static_cast<Source>(returned));
+    return result;
 }
 
 template <class Return, class Promise, class Params, class Body, class Allocator>
-Return runRampDispatch(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
-                       Promise& promise, FrameHeader*& guardHeader, std::false_type) {
-    return ::co2::detail::runRampNonVoid<Return>(frame, promise, guardHeader,
-                                                 std::is_reference<Return>{});
+TakenValue<Return>
+runRampByKind(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise& promise,
+              FrameHeader*& guardHeader,
+              std::integral_constant<RampKind, RampKind::c14CopySnapshotAndReturn>) {
+    using Stored = typename SelectRampKind<Return, Promise>::Stored;
+    using PlainStored = typename std::remove_cv<Stored>::type;
+    using PlainReturn = typename std::remove_cv<Return>::type;
+    using Source = SelectRampSource<Return, Stored>;
+    PlainStored const& boundGetter = promise.get_return_object();
+    Stored returned(boundGetter);
+    ::co2::detail::driveInitialSuspend(frame, promise, guardHeader);
+    PlainReturn const result(static_cast<Source>(returned));
+    return result;
 }
+#endif
 
 // 帧已分配：get_return_object → co_await initial_suspend。
 template <class Return, class Promise, class Params, class Body, class Allocator>
-Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise& promise) {
+TakenValue<Return> runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame,
+                           Promise& promise) {
     struct DestroyOnException {
         FrameHeader* header;
         ~DestroyOnException() {
@@ -877,18 +978,76 @@ Return runRamp(CoroutineFrame<Promise, Params, Body, Allocator>& frame, Promise&
         }
     } guard{&frame.core.prefix.header};
 
-    return ::co2::detail::runRampDispatch<Return>(frame, promise, guard.header,
-                                                  std::is_void<Return>{});
+    return ::co2::detail::runRampByKind<Return>(
+        frame, promise, guard.header,
+        std::integral_constant<RampKind, SelectRampKind<Return, Promise>::value>{});
 }
+
+#if CO2_CPLUSPLUS < 201703L
+template <class T, class = void> struct IsCompleteFailureObject : std::false_type {};
+
+template <class T>
+struct IsCompleteFailureObject<T, decltype(static_cast<void>(sizeof(T)))>
+    : std::true_type {};
+
+template <class Base, class Candidate,
+          bool Same = std::is_same<Candidate, Base>::value,
+          bool Complete = IsCompleteFailureObject<Candidate>::value>
+struct IsCompatibleFailureBase : std::false_type {};
+
+template <class Base, class Candidate, bool Complete>
+struct IsCompatibleFailureBase<Base, Candidate, true, Complete> : std::true_type {};
+
+template <class Base, class Candidate>
+struct IsCompatibleFailureBase<Base, Candidate, false, true>
+    : std::is_base_of<Base, Candidate> {};
+
+template <class Return, class Promise,
+          bool CopyOnlyTarget =
+              not std::is_void<Return>::value && not std::is_reference<Return>::value &&
+              IsCopyOnly<typename std::remove_cv<Return>::type>::value>
+struct IsDirectFailureReturn : std::true_type {};
+
+template <class Return, class Promise>
+struct IsDirectFailureReturn<Return, Promise, true> {
+    using FailurePlain = typename std::remove_cv<Return>::type;
+    using FailureResult = decltype(Promise::get_return_object_on_allocation_failure());
+    using FailureRaw = typename std::remove_reference<FailureResult>::type;
+    using FailurePlainRaw = typename std::remove_cv<FailureRaw>::type;
+    static constexpr bool value =
+        std::is_lvalue_reference<FailureResult>::value &&
+        IsCompatibleFailureBase<FailurePlain, FailurePlainRaw>::value;
+};
+
+template <class Return, class Promise>
+TakenValue<Return> makeFailureReturnObject(std::true_type) {
+    return Promise::get_return_object_on_allocation_failure();
+}
+
+template <class Return, class Promise>
+TakenValue<Return> makeFailureReturnObject(std::false_type) {
+    using Plain = typename std::remove_cv<Return>::type;
+    Plain const& bound = Promise::get_return_object_on_allocation_failure();
+    return bound;
+}
+#endif
 
 // Frame::create 返回空：分配来源以返回空报告了失败——promise 的 operator new，或者
 // 不抛异常、返回空的 allocator（禁用异常的工程里常见，开着异常时也照样接受）。
 //
 // promise 提供 get_return_object_on_allocation_failure 时交出失败对象。
 template <class Return, class Promise, class Params, class Body, class Allocator>
-Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
-                          Promise* const promise, std::true_type) {
+TakenValue<Return>
+startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
+                   Promise* const promise, std::true_type) {
+#if CO2_CPLUSPLUS >= 201703L
     if (frame == nullptr) return Promise::get_return_object_on_allocation_failure();
+#else
+    if (frame == nullptr)
+        return ::co2::detail::makeFailureReturnObject<Return, Promise>(
+            std::integral_constant<bool,
+                                   IsDirectFailureReturn<Return, Promise>::value>{});
+#endif
     return ::co2::detail::runRamp<Return>(*frame, *promise);
 }
 
@@ -896,8 +1055,9 @@ Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* cons
 // 违规，而不是在空指针上构造帧。开着异常、allocator 抛 bad_alloc 时走不到这里
 // （异常直接传给调用方）；以返回空报告失败的 allocator 两种构建下都会走到。
 template <class Return, class Promise, class Params, class Body, class Allocator>
-Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
-                          Promise* const promise, std::false_type) {
+TakenValue<Return>
+startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* const frame,
+                   Promise* const promise, std::false_type) {
     if (frame == nullptr)
         CO2_CONTRACT_FAIL("co2 coroutine frame allocation returned null, and the promise "
                           "has no get_return_object_on_allocation_failure()");
@@ -908,8 +1068,8 @@ Return startCoroutineWith(CoroutineFrame<Promise, Params, Body, Allocator>* cons
 // 表达式里置位 slot.built（见 ParamsSlot 与 CoroutineFrame::create）。
 template <class Return, class Promise, class Body, class Params, class MakeParams,
           class Allocator>
-Return startCoroutine(MakeParams&& makeParams, ParamsSlot& slot,
-                      Allocator const& allocator) {
+TakenValue<Return> startCoroutine(MakeParams&& makeParams, ParamsSlot& slot,
+                                  Allocator const& allocator) {
     using Frame = CoroutineFrame<Promise, Params, Body, Allocator>;
     Promise* promise = nullptr;
     auto* const frame =

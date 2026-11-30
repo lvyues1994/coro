@@ -46,7 +46,9 @@ set(co2_contract_violation_test_sources
     allocation_failure_without_fallback_contract_violation_test.cpp
     join_handle_join_while_awaited_contract_violation_test.cpp
     join_handle_ready_second_awaiter_contract_violation_test.cpp
-    resume_during_ramp_contract_violation_test.cpp)
+    resume_during_ramp_contract_violation_test.cpp
+    callback_awaited_twice_contract_violation_test.cpp
+    callback_empty_initiate_contract_violation_test.cpp)
 
 # 禁用异常的构建。打开之后，全部测试以 -fno-exceptions -fno-rtti 编译。库自己从编译器的
 # 开关判断有没有异常（CO2_HAS_EXCEPTIONS，见 config.hpp），这里不传任何宏给它。
@@ -167,7 +169,8 @@ set(co2_compile_fail_test_sources
     has_exceptions_override_compile_fail_test.cpp
     generator_const_rvalue_of_move_only_compile_fail_test.cpp
     sync_wait_array_result_compile_fail_test.cpp
-    as_result_array_result_compile_fail_test.cpp)
+    as_result_array_result_compile_fail_test.cpp
+    when_all_range_copy_only_compile_fail_test.cpp)
 
 foreach(co2_test_source IN LISTS co2_compile_fail_test_sources)
     co2_test_target_name("${co2_test_source}" co2_test_target)

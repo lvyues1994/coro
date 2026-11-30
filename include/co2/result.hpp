@@ -9,6 +9,7 @@
 #include "co2/config.hpp"
 #include "co2/contract.hpp"
 #include "co2/detail/copy_from.hpp"
+#include "co2/detail/value_traits.hpp"
 #include "co2/error.hpp"
 
 // co2::Result<T>：一个操作的三种结果之一——值、错误（co2::Error）、已停止。
@@ -51,19 +52,20 @@ template <class T> struct Result {
   private:
     using ValueArgument = typename detail::ResultValueArgument<T>::type;
     using HasCopyOnlyFallback =
-        std::integral_constant<bool, not std::is_move_constructible<T>::value &&
+        std::integral_constant<bool, not detail::CanMoveConstruct<T>::value &&
                                          std::is_copy_constructible<T>::value>;
     using ValueByValue =
-        detail::EnableTypeIf<ValueArgument, std::is_move_constructible<T>::value, 0>;
+        detail::EnableTypeIf<ValueArgument, detail::CanMoveConstruct<T>::value, 0>;
     using CopyOnlyConstSource =
         detail::EnableTypeIf<ValueArgument, HasCopyOnlyFallback::value, 1>;
     using CopySource = detail::CopyFrom<Result, std::is_copy_constructible<T>::value>;
-    using MoveSource = typename std::conditional<std::is_move_constructible<T>::value,
+    using MoveSource = typename std::conditional<detail::CanMoveConstruct<T>::value,
                                                  T&&, T const&>::type;
     using CommitSource = typename std::conditional<
-        not std::is_nothrow_move_constructible<T>::value &&
+        not(detail::CanMoveConstruct<T>::value &&
+            std::is_nothrow_move_constructible<T>::value) &&
             (std::is_nothrow_copy_constructible<T>::value ||
-             not std::is_move_constructible<T>::value),
+             not detail::CanMoveConstruct<T>::value),
         T const&, T&&>::type;
 
   public:
@@ -88,7 +90,7 @@ template <class T> struct Result {
     Result(ValueByValue value) noexcept(
         std::is_nothrow_constructible<T, CommitSource>::value)
         : Result(Stopped{}) {
-        constructFromByValue(value, std::is_move_constructible<T>{});
+        constructFromByValue(value, detail::CanMoveConstruct<T>{});
     }
 
     Result(CopyOnlyConstSource const& value) noexcept(
@@ -99,7 +101,7 @@ template <class T> struct Result {
 
     template <class V,
               typename std::enable_if<
-                  not std::is_move_constructible<T>::value &&
+                  not detail::CanMoveConstruct<T>::value &&
                       std::is_same<typename std::remove_cv<V>::type, T>::value &&
                       not std::is_const<V>::value &&
                       std::is_constructible<T, V&>::value,

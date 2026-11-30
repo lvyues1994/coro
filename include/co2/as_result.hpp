@@ -11,6 +11,7 @@
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/awaitable.hpp"
 #include "co2/detail/exception_pointer_slot.hpp"
+#include "co2/detail/value_traits.hpp"
 #include "co2/error.hpp"
 #include "co2/result.hpp"
 
@@ -49,24 +50,28 @@ template <class Awaiter> Completion completionOf(Awaiter&, std::false_type) noex
 
 #if CO2_HAS_EXCEPTIONS
 template <class Inner, class Promise>
-using InnerSuspendResult = decltype(std::declval<Inner&>().await_suspend(
+using InnerRawSuspendResult = decltype(std::declval<Inner&>().await_suspend(
     std::declval<coroutine_handle<Promise> const&>()));
 
+template <class Inner, class Promise>
+using InnerSuspendResult =
+    NormalizedSuspendResult<InnerRawSuspendResult<Inner, Promise>>;
+
 // asResult 的 await_suspend 返回类型：内层 void / bool → bool，句柄 → coroutine_handle<>。
-template <class Raw> struct AsResultSuspend {
+template <class Raw, bool = std::is_void<Raw>::value || std::is_same<Raw, bool>::value>
+struct AsResultSuspend {
     using type = coroutine_handle<>;
     template <class Promise>
     static coroutine_handle<> resumeSelf(coroutine_handle<Promise> const self) noexcept {
         return self;
     }
 };
-template <> struct AsResultSuspend<void> {
+template <class Raw> struct AsResultSuspend<Raw, true> {
     using type = bool;
     template <class Promise> static bool resumeSelf(coroutine_handle<Promise>) noexcept {
         return false;
     }
 };
-template <> struct AsResultSuspend<bool> : AsResultSuspend<void> {};
 #endif
 
 // 内层 awaiter 可能没能构造出来（取得它或搬动它时抛出），所以放在联合里，由 engaged
@@ -174,17 +179,21 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
     template <class Promise>
     typename AsResultSuspend<InnerSuspendResult<Inner, Promise>>::type
     await_suspend(coroutine_handle<Promise> const awaiting) {
-        using Raw = InnerSuspendResult<Inner, Promise>;
+        using Raw = InnerRawSuspendResult<Inner, Promise>;
+        static_assert(IsValidSuspendResult<Raw>::value,
+                      "await_suspend must return void, bool, or coroutine_handle<Z>");
+        using Normalized = NormalizedSuspendResult<Raw>;
         try {
-            return suspendInner(awaiting, std::is_void<Raw>{});
+            return suspendInner(awaiting, std::is_void<Normalized>{});
         } catch (...) {
             launchFailure = std::current_exception();
-            return AsResultSuspend<Raw>::resumeSelf(awaiting);
+            return AsResultSuspend<Normalized>::resumeSelf(awaiting);
         }
     }
 #else
-    auto await_ready() -> decltype(std::declval<Inner&>().await_ready()) {
-        return inner.await_ready();
+    auto await_ready()
+        -> decltype(static_cast<bool>(std::declval<Inner&>().await_ready())) {
+        return static_cast<bool>(inner.await_ready());
     }
 
     // 带类型的句柄原样交给内层：它可能要读等待者的环境。
@@ -242,7 +251,7 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
 
     // 包装搬进帧时内层能移动就移动，不能移动（删除了移动构造）就复制。
     using InnerSource =
-        typename std::conditional<std::is_move_constructible<Inner>::value, Inner&&,
+        typename std::conditional<CanMoveConstruct<Inner>::value, Inner&&,
                                   Inner const&>::type;
 
     // 圆括号直接初始化：AwaiterRef 的构造函数是 explicit。

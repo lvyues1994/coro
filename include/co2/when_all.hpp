@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <exception>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "co2/contract.hpp"
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/late_init.hpp"
+#include "co2/detail/value_traits.hpp"
 #include "co2/env.hpp"
 #include "co2/stop_token.hpp"
 #include "co2/task.hpp"
@@ -46,7 +48,7 @@ struct WhenAllState {
 
     // 只允许在启动前移动（awaiter 被移进等待者的帧）。
     WhenAllState(WhenAllState&& other) noexcept : source{std::move(other.source)} {
-        if (other.awaiting) movedAfterStart();
+        if (other.started) movedAfterStart();
     }
 
     // 违规的报告放在单独的函数里，而不是就地 CO2_CONTRACT_CHECK：GCC 14 -O2 在禁用
@@ -62,6 +64,8 @@ struct WhenAllState {
 
     void begin(coroutine_handle<> const awaiting_, stop_token parent,
                std::size_t const count) {
+        CO2_CONTRACT_CHECK(not started);
+        started = true;
         awaiting = awaiting_;
         remaining.store(count + 1U, std::memory_order_relaxed);
         if (parent.stop_possible())
@@ -99,6 +103,7 @@ struct WhenAllState {
     std::atomic<std::size_t> remaining{0U};
     std::atomic<std::size_t> firstFailure{noFailure};
     std::atomic<bool> stopped{false};
+    bool started{false};
     coroutine_handle<> awaiting;
     stop_source source;
     LateInit<stop_callback<ForwardStop>> forwarding; // 晚于 source 构造、先于它析构
@@ -142,24 +147,77 @@ void startWhenAllChild(WhenAllChild& child, WhenAllState& state, Task<T>& task,
 
 // ---- 结果类型：值通道拼接 ----
 
-template <class T> struct WhenAllValueTuple { using type = std::tuple<T>; };
-template <> struct WhenAllValueTuple<void> { using type = std::tuple<>; };
+template <class Acc, class... Rest> struct FilterNonVoidTuple {
+    using type = Acc;
+};
+template <class... Kept, class... Rest>
+struct FilterNonVoidTuple<std::tuple<Kept...>, void, Rest...>
+    : FilterNonVoidTuple<std::tuple<Kept...>, Rest...> {};
+template <class... Kept, class Head, class... Rest>
+struct FilterNonVoidTuple<std::tuple<Kept...>, Head, Rest...>
+    : FilterNonVoidTuple<std::tuple<Kept..., Head>, Rest...> {};
 
 template <class Tuple> struct VoidIfEmptyTuple { using type = Tuple; };
 template <> struct VoidIfEmptyTuple<std::tuple<>> { using type = void; };
 
 template <class... T>
-using WhenAllTupleResult = typename VoidIfEmptyTuple<decltype(std::tuple_cat(
-    std::declval<typename WhenAllValueTuple<T>::type>()...))>::type;
+using WhenAllTupleResult =
+    typename VoidIfEmptyTuple<typename FilterNonVoidTuple<std::tuple<>, T...>::type>::type;
 
-template <class T> std::tuple<T> takeAsTuple(Task<T>& task) {
-    return std::tuple<T>(TaskAccess::takeResult(task));
+template <std::size_t Current, class NonVoidAcc, class PrevAcc, std::size_t LastEnd,
+          class... Rest>
+struct WhenAllCollectPlan;
+
+template <std::size_t Current, std::size_t... NonVoids, std::size_t... Prevs,
+          std::size_t LastEnd>
+struct WhenAllCollectPlan<Current, std::index_sequence<NonVoids...>,
+                          std::index_sequence<Prevs...>, LastEnd> {
+    using NonVoidIndices = std::index_sequence<NonVoids...>;
+    using PrevEnds = std::index_sequence<Prevs...>;
+    static constexpr std::size_t afterLast = LastEnd;
+};
+
+template <std::size_t Current, std::size_t... NonVoids, std::size_t... Prevs,
+          std::size_t LastEnd, class... Rest>
+struct WhenAllCollectPlan<Current, std::index_sequence<NonVoids...>,
+                          std::index_sequence<Prevs...>, LastEnd, void, Rest...>
+    : WhenAllCollectPlan<Current + 1U, std::index_sequence<NonVoids...>,
+                         std::index_sequence<Prevs...>, LastEnd, Rest...> {};
+
+template <std::size_t Current, std::size_t... NonVoids, std::size_t... Prevs,
+          std::size_t LastEnd, class Head, class... Rest>
+struct WhenAllCollectPlan<Current, std::index_sequence<NonVoids...>,
+                          std::index_sequence<Prevs...>, LastEnd, Head, Rest...>
+    : WhenAllCollectPlan<Current + 1U, std::index_sequence<NonVoids..., Current>,
+                         std::index_sequence<Prevs..., LastEnd>, Current + 1U, Rest...> {};
+
+template <std::size_t Begin, class Tuple, std::size_t... Offset>
+void takeVoidSliceImpl(Tuple& tasks, std::index_sequence<Offset...>) {
+    static_cast<void>(tasks);
+    int const ordered[] = {
+        0, (TaskAccess::takeResult(std::get<Begin + Offset>(tasks)), 0)...};
+    static_cast<void>(ordered);
 }
 
-inline std::tuple<> takeAsTuple(Task<void>& task) {
-    TaskAccess::takeResult(task);
-    return std::tuple<>{};
+template <std::size_t Begin, std::size_t End, class Tuple>
+void takeVoidSlice(Tuple& tasks) {
+    ::co2::detail::takeVoidSliceImpl<Begin>(tasks,
+                                            std::make_index_sequence<End - Begin>{});
 }
+
+template <class U> struct StagedStrictCopySlot {
+    LateInit<U> staged;
+};
+
+template <class U, bool IsVoid = std::is_void<U>::value>
+struct IsStrictCopyOnlyTaskResult : IsStrictCopyOnly<U> {};
+
+template <class U>
+struct IsStrictCopyOnlyTaskResult<U, true> : std::false_type {};
+
+template <class U>
+using TupleStageSlot = typename std::conditional<
+    IsStrictCopyOnlyTaskResult<U>::value, StagedStrictCopySlot<U>, EmptyTupleStage>::type;
 
 template <class... T> struct WhenAllTuple {
     using Result = WhenAllTupleResult<T...>;
@@ -227,10 +285,78 @@ template <class... T> struct WhenAllTuple {
         static_cast<void>(ordered);
     }
 
+    // 直接用花括号初始化目标 tuple（[dcl.init.list]/4 保证严格从左到右求值），免去中间
+    // 单元素临时 tuple 与 std::tuple_cat 的多次搬运，并支持显式移动构造、混合 CopyOnly /
+    // MoveOnly 元素以及显式删除了 C(C const&&) 的 CopyOnly 元素。
+#if CO2_CPLUSPLUS >= 201703L
     template <std::size_t... Index>
     Result collect(std::false_type, std::index_sequence<Index...>) {
-        return std::tuple_cat(::co2::detail::takeAsTuple(std::get<Index>(tasks))...);
+        using Plan = WhenAllCollectPlan<0U, std::index_sequence<>, std::index_sequence<>,
+                                        0U, T...>;
+        return collectTuple(typename Plan::NonVoidIndices{}, typename Plan::PrevEnds{},
+                            std::integral_constant<std::size_t, Plan::afterLast>{});
     }
+
+    template <std::size_t... NonVoidIdx, std::size_t... PrevEnd, std::size_t AfterLast>
+    Result collectTuple(std::index_sequence<NonVoidIdx...>,
+                        std::index_sequence<PrevEnd...>,
+                        std::integral_constant<std::size_t, AfterLast>) {
+        std::tuple<TupleStageSlot<T>...> stage;
+        static_cast<void>(stage);
+        struct FinishTrailingVoidSlice {
+            std::tuple<Task<T>...>& target;
+#if CO2_HAS_EXCEPTIONS
+            int uncaught{std::uncaught_exceptions()};
+            ~FinishTrailingVoidSlice() noexcept(false) {
+                if (std::uncaught_exceptions() == uncaught)
+                    ::co2::detail::takeVoidSlice<AfterLast, count>(target);
+            }
+#else
+            ~FinishTrailingVoidSlice() noexcept {
+                ::co2::detail::takeVoidSlice<AfterLast, count>(target);
+            }
+#endif
+        } finish{tasks};
+        return Result{(::co2::detail::takeVoidSlice<PrevEnd, NonVoidIdx>(tasks),
+                       TaskAccess::takeTupleElement(std::get<NonVoidIdx>(tasks),
+                                                    std::get<NonVoidIdx>(stage)))...};
+    }
+#else
+    template <std::size_t... Index>
+    TakenValue<Result> collect(std::false_type, std::index_sequence<Index...>) {
+        using Plan = WhenAllCollectPlan<0U, std::index_sequence<>, std::index_sequence<>,
+                                        0U, T...>;
+        return collectTuple(typename Plan::NonVoidIndices{}, typename Plan::PrevEnds{},
+                            std::integral_constant<std::size_t, Plan::afterLast>{},
+                            CanMoveConstruct<Result>{});
+    }
+
+    template <std::size_t... NonVoidIdx, std::size_t... PrevEnd, std::size_t AfterLast>
+    Result collectTuple(std::index_sequence<NonVoidIdx...>,
+                        std::index_sequence<PrevEnd...>,
+                        std::integral_constant<std::size_t, AfterLast>, std::true_type) {
+        std::tuple<TupleStageSlot<T>...> stage;
+        static_cast<void>(stage);
+        Result result{(::co2::detail::takeVoidSlice<PrevEnd, NonVoidIdx>(tasks),
+                       TaskAccess::takeTupleElement(std::get<NonVoidIdx>(tasks),
+                                                    std::get<NonVoidIdx>(stage)))...};
+        ::co2::detail::takeVoidSlice<AfterLast, count>(tasks);
+        return result;
+    }
+
+    template <std::size_t... NonVoidIdx, std::size_t... PrevEnd, std::size_t AfterLast>
+    TakenValue<Result>
+    collectTuple(std::index_sequence<NonVoidIdx...>, std::index_sequence<PrevEnd...>,
+                 std::integral_constant<std::size_t, AfterLast>, std::false_type) {
+        std::tuple<TupleStageSlot<T>...> stage;
+        static_cast<void>(stage);
+        Result const result{(::co2::detail::takeVoidSlice<PrevEnd, NonVoidIdx>(tasks),
+                             TaskAccess::takeTupleElement(std::get<NonVoidIdx>(tasks),
+                                                          std::get<NonVoidIdx>(stage)))...};
+        ::co2::detail::takeVoidSlice<AfterLast, count>(tasks);
+        return result;
+    }
+#endif
 
     template <std::size_t... Index>
     void collect(std::true_type, std::index_sequence<Index...>) {
@@ -248,6 +374,13 @@ template <class T> struct WhenAllRangeResult { using type = std::vector<T>; };
 template <> struct WhenAllRangeResult<void> { using type = void; };
 
 template <class T> struct WhenAllRange {
+    // 结果收进 std::vector<T>，它的 reserve / push_back 要求 T 可移动插入
+    // （[vector.capacity]）。删除了移动构造的 T 在 libstdc++ 上碰巧能编过，libc++ 是硬
+    // 错误；在这里统一拒绝。这类结果用变长参数的 whenAll，它给出 tuple。
+    static_assert(std::is_void<T>::value || CanMoveConstruct<T>::value,
+                  "co2::whenAll(std::vector<Task<T>>) collects into std::vector<T>, which "
+                  "needs a move-constructible T; use whenAll(task, task...) instead");
+
     using Result = typename WhenAllRangeResult<T>::type;
 
     explicit WhenAllRange(std::vector<Task<T>> tasks_)
@@ -287,7 +420,7 @@ template <class T> struct WhenAllRange {
         auto results = Result{};
         results.reserve(tasks.size());
         for (auto& task : tasks)
-            results.push_back(TaskAccess::takeResult(task));
+            results.push_back(TaskAccess::takeForwardedResult(task));
         return results;
     }
 

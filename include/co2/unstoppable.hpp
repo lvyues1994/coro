@@ -1,10 +1,12 @@
 #pragma once
 
+#include <type_traits>
 #include <utility>
 
 #include "co2/config.hpp"
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/awaitable.hpp"
+#include "co2/detail/value_traits.hpp"
 
 // co2::unstoppable(awaitable)：对被包住的操作隐藏停止请求
 // （std::execution::unstoppable 在 co2 里的拼写）。
@@ -33,7 +35,7 @@ struct UnstoppableLaunch {};
 template <class Inner> struct UnstoppableAwaiter {
   private:
     using InnerSource =
-        typename std::conditional<std::is_move_constructible<Inner>::value, Inner&&,
+        typename std::conditional<CanMoveConstruct<Inner>::value, Inner&&,
                                   Inner const&>::type;
 
   public:
@@ -49,8 +51,9 @@ template <class Inner> struct UnstoppableAwaiter {
 
     UnstoppableAwaiter& operator=(UnstoppableAwaiter&&) = delete;
 
-    auto await_ready() -> decltype(std::declval<Inner&>().await_ready()) {
-        return inner.await_ready();
+    auto await_ready()
+        -> decltype(static_cast<bool>(std::declval<Inner&>().await_ready())) {
+        return static_cast<bool>(inner.await_ready());
     }
 
     template <class Promise>
@@ -60,7 +63,8 @@ template <class Inner> struct UnstoppableAwaiter {
     }
 
     auto await_resume() -> decltype(std::declval<Inner&>().await_resume()) {
-        return inner.await_resume();
+        using Result = decltype(std::declval<Inner&>().await_resume());
+        return ForwardAwaitResume<Result>::call(inner);
     }
 
     // 内层有这个成员时才有：被包住的操作怎么结束的，原样转发。

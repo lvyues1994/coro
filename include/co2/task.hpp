@@ -10,6 +10,7 @@
 #include "co2/completion.hpp"
 #include "co2/contract.hpp"
 #include "co2/coroutine.hpp"
+#include "co2/detail/value_traits.hpp"
 #include "co2/env.hpp"
 #include "co2/error.hpp"
 #include "co2/just.hpp"
@@ -66,6 +67,41 @@ template <> union TaskStorage<void> {
     Error error;
 };
 
+struct EmptyTupleStage {};
+
+// return_value 构造结果时的来源：std::forward<Value>(value)。只有一处例外——同型的非
+// volatile 右值构造不了 U、而 U 能从 U const& 复制时（典型是删除了移动构造、只能复制的
+// 类型），退回按 U const& 复制。其余情形保留 C(C&)、C(volatile C&)、C(C const&&) 与
+// C(volatile C&&) 的原重载选择。
+template <class U, class Value,
+          bool SameType = std::is_same<
+              typename std::remove_cv<typename std::remove_reference<Value>::type>::type,
+              U>::value>
+struct TaskReturnSource {
+    using type = Value&&;
+};
+
+template <class U, class Value> struct TaskReturnSource<U, Value, true> {
+    using RawValue = typename std::remove_reference<Value>::type;
+    using type = typename std::conditional<
+        not CanDirectConstructFrom<U, Value&&>::value &&
+            not std::is_lvalue_reference<Value>::value &&
+            not std::is_volatile<RawValue>::value &&
+            std::is_constructible<U, U const&>::value,
+        U const&, Value&&>::type;
+};
+
+template <class T>
+using IsStrictCopyOnly =
+    std::integral_constant<bool, not CanMoveConstruct<T>::value &&
+                                     not std::is_constructible<T, T const&&>::value &&
+                                     std::is_constructible<T, T const&>::value>;
+
+template <class T>
+using TupleElementResult = typename std::conditional<
+    CanMoveConstruct<T>::value, T,
+    typename std::conditional<IsStrictCopyOnly<T>::value, T const&, T const>::type>::type;
+
 template <class T> struct TaskPromise {
     static_assert(std::is_void<T>::value ||
                       (std::is_object<T>::value && not std::is_array<T>::value &&
@@ -105,28 +141,23 @@ template <class T> struct TaskPromise {
 
     FinalAwaiter final_suspend() noexcept { return {}; }
 
-    // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。
+    // 与 std::execution::task 相同（[task.promise]）：以 std::forward<Value>(value) 直接
+    // 初始化结果，不要求能隐式转换，explicit 构造函数同样参与；Value 默认为 T，所以
+    // CO2_RETURN({1, 2}) 可用。圆括号是有意的：泛型 T 上花括号可能选中 initializer_list
+    // 构造函数。比标准多接受一种写法，见 TaskReturnSource。
     // state 与构造在同一个完整表达式里置位（codex4 扫描）：U 的构造函数经隐式转换取实参
     // 时，转换出的临时对象的析构若抛出，值已经构造好，fail() 要看到 state 为 value 才会
-    // 先销毁它。只在 Value&& 自身无法构造 U（典型是删除了普通移动构造的同型非 volatile
-    // 右值）时才退回按 U const& 复制，保留 C(C&)、C(volatile C&)、C(C const&&) 与
-    // C(volatile C&&) 的原重载选择。
+    // 先销毁它。
     template <class Value = T, class U = T,
               class = typename std::enable_if<not std::is_void<U>::value>::type>
     void return_value(Value&& value) {
-        using RawValue = typename std::remove_reference<Value>::type;
-        using Forwarded = typename std::conditional<
-            not std::is_constructible<U, Value&&>::value &&
-                std::is_same<typename std::remove_cv<RawValue>::type, U>::value &&
-                not std::is_volatile<RawValue>::value &&
-                std::is_constructible<U, U const&>::value,
-            U const&, Value&&>::type;
+        using Source = typename TaskReturnSource<U, Value>::type;
         void* const at = std::addressof(storage.value);
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winit-list-lifetime"
 #endif
-        state = (static_cast<void>(::new (at) U(static_cast<Forwarded>(value))),
+        state = (static_cast<void>(::new (at) U(static_cast<Source>(value))),
                  TaskState::value);
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
@@ -199,7 +230,7 @@ template <class T> struct TaskPromise {
     // 取走值，只可一次。它同时是不认识 await_completion() 的调用方的兜底（手写的包装
     // awaiter、原生 co_await 都直接调用 await_resume()）：错误在这里变回异常，与从前
     // 一样；已停止没有值可给，是契约违规。
-    T result() {
+    TakenValue<T> result() {
         if (state != TaskState::value) failToGiveValue();
         return takeValue(std::is_void<T>{});
     }
@@ -209,7 +240,7 @@ template <class T> struct TaskPromise {
     template <class Receiver, class U = T>
     void emplaceValueInto(Receiver& receiver) {
         if (state != TaskState::value) failToGiveValue();
-        using Source = typename std::conditional<std::is_move_constructible<U>::value,
+        using Source = typename std::conditional<CanMoveConstruct<U>::value,
                                                  U&&, U const&>::type;
         receiver.emplace(static_cast<Source>(storage.value));
         storage.value.~U();
@@ -218,7 +249,7 @@ template <class T> struct TaskPromise {
 
     template <class U = T> Result<U> takeValueIntoResult() {
         if (state != TaskState::value) failToGiveValue();
-        using Source = typename std::conditional<std::is_move_constructible<U>::value,
+        using Source = typename std::conditional<CanMoveConstruct<U>::value,
                                                  U&&, U const&>::type;
         Result<U> result(static_cast<Source>(storage.value));
         storage.value.~U();
@@ -231,6 +262,8 @@ template <class T> struct TaskPromise {
     EnvStopToken stopToken; // 根持有引用；被等待的子 Task 借用等待者的
     TaskState state{TaskState::empty};
     bool started{};
+
+    friend struct detail::TaskAccess;
 
   private:
     // result() 没有值可给的三种情况，单独放在一个函数里：每次 await 都经过 result()，
@@ -261,8 +294,8 @@ template <class T> struct TaskPromise {
     }
 
     // 移动构造抛出时值留在原处、state 不变，析构函数仍会清理。
-    template <class U = T> U takeValue(std::false_type) {
-        return takeValueImpl<U>(std::is_move_constructible<U>{});
+    template <class U = T> TakenValue<U> takeValue(std::false_type) {
+        return takeValueImpl<U>(CanMoveConstruct<U>{});
     }
 
     template <class U> U takeValueImpl(std::true_type) {
@@ -272,7 +305,7 @@ template <class T> struct TaskPromise {
         return result;
     }
 
-    template <class U> U takeValueImpl(std::false_type) {
+    template <class U> TakenValue<U> takeValueImpl(std::false_type) {
         U const result(storage.value);
         storage.value.~U();
         state = TaskState::empty;
@@ -355,7 +388,10 @@ template <class T> struct Task {
         return awaiter().await_suspend(awaiting);
     }
 
-    T await_resume() { return awaiter().await_resume(); }
+    T await_resume() {
+        CO2_CONTRACT_CHECK(handle);
+        return handle.promise().result();
+    }
 
     Completion await_completion() noexcept { return awaiter().await_completion(); }
 
@@ -436,6 +472,13 @@ struct TaskAccess {
     }
 
     template <class T>
+    static TakenValue<T>
+    takeForwardedResultOf(coroutine_handle<TaskPromise<T>> const frame) {
+        CO2_CONTRACT_CHECK(frame && frame.done());
+        return frame.promise().result();
+    }
+
+    template <class T>
     static Completion
     completionOfFrame(coroutine_handle<TaskPromise<T>> const frame) noexcept {
         CO2_CONTRACT_CHECK(frame && frame.done());
@@ -445,6 +488,26 @@ struct TaskAccess {
     template <class T> static T takeResult(Task<T>& task) {
         CO2_CONTRACT_CHECK(task.handle && task.handle.done());
         return task.handle.promise().result();
+    }
+
+    template <class T> static TakenValue<T> takeForwardedResult(Task<T>& task) {
+        CO2_CONTRACT_CHECK(task.handle && task.handle.done());
+        return task.handle.promise().result();
+    }
+
+    template <class T>
+    static TupleElementResult<T> takeTupleElement(Task<T>& task, EmptyTupleStage) {
+        CO2_CONTRACT_CHECK(task.handle && task.handle.done());
+        auto& promise = task.handle.promise();
+        if (promise.state != TaskState::value) promise.failToGiveValue();
+        return promise.template takeValueImpl<T>(CanMoveConstruct<T>{});
+    }
+
+    template <class T, class StageSlot>
+    static T const& takeTupleElement(Task<T>& task, StageSlot& stage) {
+        CO2_CONTRACT_CHECK(task.handle && task.handle.done());
+        task.handle.promise().emplaceValueInto(stage.staged);
+        return stage.staged.get();
     }
 
     // 根取走结果（只可一次，已停止也算）：已停止是空的 optional，错误在这里变回异常。
@@ -477,16 +540,22 @@ struct TaskAccess {
     }
 
     // 把结果整个取成值（只可一次）：三种结果都不抛。asResult(Task) 的根用它。Result<T>
-    // 用圆括号构造，理由见 result.hpp（codex6#2）。
-    template <class T> static Result<T> takeOutcome(Task<T>& task) {
-        CO2_CONTRACT_CHECK(task.handle && task.handle.done());
-        auto& promise = task.handle.promise();
+    // 用圆括号构造，理由见 result.hpp（codex6#2）。按帧句柄提取结果，允许左值 Task 在运行
+    // 期间将所有权移交给其他存活的宿主对象。
+    template <class T>
+    static Result<T> takeOutcomeOf(coroutine_handle<TaskPromise<T>> const frame) {
+        CO2_CONTRACT_CHECK(frame && frame.done());
+        auto& promise = frame.promise();
         if (promise.state == TaskState::stopped) {
             promise.takeStopped();
             return Result<T>::stopped();
         }
         if (promise.state == TaskState::error) return Result<T>(promise.takeError());
-        return valueAsResult(task, std::is_void<T>{});
+        return valueAsResultOf(frame, std::is_void<T>{});
+    }
+
+    template <class T> static Result<T> takeOutcome(Task<T>& task) {
+        return takeOutcomeOf(task.handle);
     }
 
     template <class T> static bool hasError(Task<T> const& task) noexcept {
@@ -524,20 +593,23 @@ struct TaskAccess {
     }
 
     // 取值时 T 的移动 / 复制构造抛出：与 asResult 的其他路径一样接成错误。
-    template <class T> static Result<T> valueAsResult(Task<T>& task, std::false_type) {
+    template <class T>
+    static Result<T> valueAsResultOf(coroutine_handle<TaskPromise<T>> const frame,
+                                     std::false_type) {
 #if CO2_HAS_EXCEPTIONS
         try {
-            return task.handle.promise().takeValueIntoResult();
+            return frame.promise().takeValueIntoResult();
         } catch (...) {
             return Result<T>(Error{std::current_exception()});
         }
 #else
-        return task.handle.promise().takeValueIntoResult();
+        return frame.promise().takeValueIntoResult();
 #endif
     }
 
-    static Result<void> valueAsResult(Task<void>& task, std::true_type) {
-        takeResult(task);
+    static Result<void> valueAsResultOf(coroutine_handle<TaskPromise<void>> const frame,
+                                        std::true_type) {
+        takeResultOf(frame);
         return Result<void>{};
     }
 };
