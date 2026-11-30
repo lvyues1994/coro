@@ -8,6 +8,7 @@
 
 #include "co2/completion.hpp"
 #include "co2/config.hpp"
+#include "co2/contract.hpp"
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/awaitable.hpp"
 #include "co2/detail/exception_pointer_slot.hpp"
@@ -163,8 +164,13 @@ template <class Inner> struct AsResultAwaiter : private AsResultStorage<Inner> {
     // 者，越过 asResult；头部注释承诺"被包住的操作抛出的异常也被接成错误"，所以这里接
     // 住、不挂起，在 await_resume 里交付为错误。launchFailure 非空时内层可能没有构造，
     // 此后不再碰它。
+    //
+    // 既没有异常也没有内层，只能是被搬走之后又拿来等待，按契约违规报告。写明这一条之后，
+    // 优化器也知道往下 inner 一定已构造：GCC 14 在 -O3 下沿移动构造函数里"来源没有内层"
+    // 的那条路径推下来，会对 inner 报 -Wmaybe-uninitialized。
     bool await_ready() {
         if (launchFailure) return true;
+        CO2_CONTRACT_CHECK(engaged);
         try {
             return static_cast<bool>(inner.await_ready());
         } catch (...) {
