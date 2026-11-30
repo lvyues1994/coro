@@ -301,9 +301,13 @@ struct SelectElementsKind<Range, Ref, V, false>
 // 成对选择范围协议：内置数组 → 成对且形成合法（可解引用、可递增、可判不等）迭代器/哨兵的
 // 成员 begin/end → 成对的 ADL 非成员 begin/end。按协议枚举分派到独立的类模板特化，避免在
 // 数组或成对成员已经可用时仍然实例化命名空间里带 auto 返回类型推导的泛型自由 begin/end。
+//
+// 下面两个无参的 begin / end 只为挡住外层命名空间里的同名声明，让 begin(range) 只靠 ADL
+// 找函数；它们不接受实参，永远选不上，所以只声明、不定义。不写成 = delete：MSVC v143
+// （19.44）在非限定查找找到被删除的函数时，连 ADL 找到的重载也选不上（v145 已修）。
 namespace range_access {
-void begin() = delete;
-void end() = delete;
+void begin();
+void end();
 
 template <class Iter, class Sentinel>
 using ValidIteratorAndSentinel = decltype(
@@ -825,17 +829,22 @@ Generator<Ref, V> GeneratorPromise<Ref, V>::get_return_object() noexcept {
 // elements_of(range)：把任意范围包成同型生成器。左值范围按引用捕获。
 // 按内置数组 → 成员 → ADL 的顺序查找 begin / end，并用 LateInit::emplaceFrom 原地保存起止
 // 迭代器，不要求迭代器可默认构造或可赋值，也不在 C++17 起要求迭代器可移动构造。
+//
+// 起止迭代器的类型从 Range 推出，不在帧局部的声明里写 decltype(...range...)：函数模板的
+// 局部类里，MSVC（v143 / v145）对 typename X<decltype(引用成员)>::type 形式的成员声明报
+// C2530（references must be initialized）。
+template <class Range>
+using RangeBeginIterator = typename std::decay<decltype(
+    range_access::rangeBegin(unwrapRange(std::declval<Range&>())))>::type;
+template <class Range>
+using RangeEndSentinel = typename std::decay<decltype(
+    range_access::rangeEnd(unwrapRange(std::declval<Range&>())))>::type;
+
 template <class Ref, class V, class Range>
 auto rangeGenerator(Range range)
     CO2_BEG((Generator<Ref, V>), (range),
-            ::co2::detail::LateInit<typename std::decay<decltype(
-                ::co2::detail::range_access::rangeBegin(
-                    ::co2::detail::unwrapRange(range)))>::type>
-                first;
-            ::co2::detail::LateInit<typename std::decay<decltype(
-                ::co2::detail::range_access::rangeEnd(
-                    ::co2::detail::unwrapRange(range)))>::type>
-                last;) {
+            ::co2::detail::LateInit<::co2::detail::RangeBeginIterator<Range>> first;
+            ::co2::detail::LateInit<::co2::detail::RangeEndSentinel<Range>> last;) {
     first.emplaceFrom([&] {
         return ::co2::detail::range_access::rangeBegin(::co2::detail::unwrapRange(range));
     });

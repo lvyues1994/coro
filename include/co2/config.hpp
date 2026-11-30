@@ -64,6 +64,10 @@
 // DSL 展开的 switch 状态机在 co_return 之后必然留下不可达的 break / 收尾语句，GCC 与
 // Clang 不报，MSVC /W4 报 C4702。dsl.hpp 用这两个宏把生成的函数包起来。`number` 可以是
 // 空格分隔的多个编号。
+//
+// C4702 的另一个来源是使用者的类型：某个操作（构造、析构、await_suspend 等）总是抛出时，
+// 它内联进库的模板之后，排在后面的语句就不可达，警告报在库头文件的行号上，使用者改不了。
+// 出现过这种情况的头文件整个包在这两个宏里。
 #if defined(_MSC_VER) && !defined(__clang__)
 #define CO2_DETAIL_MSVC_WARNING_PUSH_DISABLE(number)                                   \
     __pragma(warning(push)) __pragma(warning(disable : number))

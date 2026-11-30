@@ -110,7 +110,8 @@ template <> struct coroutine_handle<void> {
 
     friend constexpr bool operator<(coroutine_handle const left,
                                     coroutine_handle const right) noexcept {
-        return std::less<void const*>{}(left.frame, right.frame);
+        // 按帧头指针自身的类型比较：经由 void const* 比较在 MSVC 上不是常量表达式。
+        return std::less<detail::FrameHeader const*>{}(left.frame, right.frame);
     }
 
     friend constexpr bool operator>(coroutine_handle const left,

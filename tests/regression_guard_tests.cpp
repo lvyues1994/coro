@@ -980,10 +980,19 @@ auto readsBuilt(int _co2_built) CO2_BEG(co2::Task<int>, (_co2_built)) {
 }
 CO2_END
 
+// 与宏内部的形参 / 局部同名时，MSVC /W4 报 C4458（声明遮蔽类成员，相当于这套测试在 GCC
+// 与 Clang 上没有打开的 -Wshadow）。这里测的是同名时读写的仍是用户的变量，不是没有告警。
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4458)
+#endif
 auto readsAt(void* _co2_at) CO2_BEG(co2::Task<int>, (_co2_at)) {
     CO2_RETURN(*static_cast<int*>(_co2_at));
 }
 CO2_END
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
 
 auto readsOtherNames(int _co2_params, int _co2_outcome, int _co2_slot)
     CO2_BEG(co2::Task<int>, (_co2_params, _co2_outcome, _co2_slot)) {
@@ -1044,11 +1053,19 @@ auto resumesIntoResumed() CO2_BEG(co2::Task<int>, (), int _co2_resumed{};) {
 }
 CO2_END
 
+// C4458：见 readsAt。
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4458)
+#endif
 auto resumesIntoAwaiter() CO2_BEG(co2::Task<int>, (), int _co2_awaiter{};) {
     CO2_AWAIT_SET(_co2_awaiter, ReadyValue{9});
     CO2_RETURN(_co2_awaiter);
 }
 CO2_END
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
 
 auto resumesIntoAStackResumed() CO2_BEG(co2::Task<int>, ()) {
     {

@@ -89,7 +89,11 @@ function(co2_configure_test_target target)
         # 让 config.hpp 的 _MSVC_LANG 版本判断在 CI 里真正被测到。
         # C4324：alignas 导致结构体填充——AwaitSlot / MoveOnlyFunction 的内联缓冲刻意如此。
         # C4127：条件表达式为常量——C++14 没有 if constexpr，模板里依赖 T 的 if 必然如此。
-        target_compile_options(${target} PRIVATE /W4 /WX /permissive- /wd4324 /wd4127)
+        # C4722：析构函数从不返回——测试里故意写了总是抛出的析构函数。
+        # /utf-8：源文件是不带 BOM 的 UTF-8。不加的话 MSVC 按系统代码页读，测试里的非
+        # ASCII 字面量（U'雪'）会被拆成多个字符。
+        target_compile_options(
+            ${target} PRIVATE /W4 /WX /permissive- /utf-8 /wd4324 /wd4127 /wd4722)
     else()
         target_compile_options(
             ${target}
