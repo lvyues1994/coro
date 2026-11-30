@@ -77,7 +77,8 @@ else()
     write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/co2ConfigVersion.cmake
         VERSION ${PROJECT_VERSION}
-        COMPATIBILITY ExactVersion)
+        COMPATIBILITY ExactVersion
+        ARCH_INDEPENDENT)
 endif()
 
 install(

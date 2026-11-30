@@ -312,6 +312,11 @@ jobs:
           cmake --build build
           cmake --install build
 
+      - name: Verify prerelease version rejection
+        run: |
+          cmake -DCO2_INSTALL_PREFIX="${{ github.workspace }}/prefix" \
+            -P tests/check_prerelease_package_version.cmake
+
       - name: Configure consumer
         run: |
           cmake -S tests/install_consumer -B build-consumer -G Ninja \
