@@ -535,10 +535,11 @@ template <class Task, class Make> EventLog runStartThrows(Make make, bool const 
 // 返回对象何时从它初始化，[dcl.fct.def.coroutine]/7 的措辞没有说清（CWG 2563，尚未
 // 决议）：
 //   - GCC 13 / 14、Clang 18：调用 get_return_object() 时当场转换；
-//   - GCC 15 / 16：按 CWG 2563 的提议决议，协程第一次回到调用方时才 return gro，这时
-//     协程体已经跑过，读到的是它改过之后的成员。
-// co2 当场转换，这一点固定核对；原生一侧两种都接受，由场景 13 量出是哪一种，场景 14
-// 里引用形式的代理按它核对。
+//   - GCC 15 / 16、MSVC：按 CWG 2563 的提议决议，协程第一次回到调用方时才 return gro，
+//     这时协程体已经跑过，读到的是它改过之后的成员；若 final_suspend 自销毁了协程帧，
+//     return gro 解引用的就是已释放内存（MSVC Debug 堆填成 0xDDDDDDDD = -572662307）。
+// co2 当场转换（含自销毁帧），这一点固定核对；原生一侧先在保留帧上量出是哪一种，延迟转换
+// 下不再执行自销毁帧的悬空解引用，场景 14 里引用形式的原生代理也统一保留帧到返回后销毁。
 
 enum class ReferenceGro { eager, late };
 
@@ -607,16 +608,6 @@ EventLog runCo2MemberTicket() {
     return log;
 }
 
-EventLog runStdMemberTicket() {
-    EventLog log;
-    auto const retained = stdRetainedTicket();
-    log.add("retained " + trace::intToString(retained.number));
-    lastStdRetainedTicketFrame.destroy();
-    auto const destroyed = stdSelfDestroyingTicket();
-    log.add("self-destroying " + trace::intToString(destroyed.number));
-    return log;
-}
-
 EventLog memberTicketLog(int const number) {
     EventLog log;
     log.add("retained " + trace::intToString(number));
@@ -625,11 +616,19 @@ EventLog memberTicketLog(int const number) {
 }
 
 // 协程体把成员从 1 改成 9：当场复制得到 1，延迟到返回时才复制得到 9。返回原生一侧的做法。
-ReferenceGro compareMemberTicket(EventLog const& co2Log, EventLog const& stdLog) {
+ReferenceGro compareMemberTicket(EventLog const& co2Log) {
     compare("value return initialized from promise member reference before body runs "
             "(co2 against the eager copy)",
             co2Log, memberTicketLog(1));
-    if (stdLog.events == memberTicketLog(9).events) return ReferenceGro::late;
+
+    auto const retained = stdRetainedTicket();
+    lastStdRetainedTicketFrame.destroy();
+    if (retained.number == 9) return ReferenceGro::late;
+
+    EventLog stdLog;
+    stdLog.add("retained " + trace::intToString(retained.number));
+    auto const destroyed = stdSelfDestroyingTicket();
+    stdLog.add("self-destroying " + trace::intToString(destroyed.number));
     compare("value return initialized from promise member reference before body runs",
             co2Log, stdLog);
     return ReferenceGro::eager;
@@ -654,6 +653,8 @@ RefBox boxOne{1};
 RefBox boxTwo{2};
 co2::coroutine_handle<> lastCo2ProxyRefFrame{};
 std::coroutine_handle<> lastStdProxyRefFrame{};
+std::coroutine_handle<> lastStdRvalueProxyRefFrame{};
+std::coroutine_handle<> lastStdDualProxyFrame{};
 
 struct Co2ProxyRefPromise {
     RefProxy proxy{&boxOne};
@@ -709,9 +710,13 @@ struct Co2RvalueProxyRefPromise {
 
 struct StdRvalueProxyRefPromise {
     RefProxy stored{&boxOne};
-    RefProxy&& get_return_object() noexcept { return std::move(stored); }
+    RefProxy&& get_return_object() noexcept {
+        lastStdRvalueProxyRefFrame =
+            std::coroutine_handle<StdRvalueProxyRefPromise>::from_promise(*this);
+        return std::move(stored);
+    }
     std::suspend_never initial_suspend() noexcept { return {}; }
-    std::suspend_never final_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
     void return_void() noexcept { stored.target = &boxTwo; }
     void unhandled_exception() noexcept {}
 };
@@ -770,9 +775,13 @@ struct Co2DualProxyPromise {
 
 struct StdDualProxyPromise {
     DualProxy proxy{&boxOne, &boxTwo};
-    DualProxy& get_return_object() noexcept { return proxy; }
+    DualProxy& get_return_object() noexcept {
+        lastStdDualProxyFrame =
+            std::coroutine_handle<StdDualProxyPromise>::from_promise(*this);
+        return proxy;
+    }
     std::suspend_never initial_suspend() noexcept { return {}; }
-    std::suspend_never final_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
     void return_void() noexcept {}
     void unhandled_exception() noexcept {}
 };
@@ -844,6 +853,7 @@ void checkReferenceProxies(ReferenceGro const native) {
     RefBox& fromStdLvalue = stdProxyRefCoro();
     lastStdProxyRefFrame.destroy();
     RefBox& fromStdRvalue = stdRvalueProxyRefCoro(Co2RvalueProxyRefTag{});
+    lastStdRvalueProxyRefFrame.destroy();
 
     RefBox const& expectedStd = native == ReferenceGro::late ? boxTwo : boxOne;
     if (&fromCo2 == &boxOne && &fromStdLvalue == &expectedStd &&
@@ -882,6 +892,7 @@ EventLog runCo2ProxyAndHeterogeneous() {
 EventLog runStdProxyAndHeterogeneous() {
     EventLog log;
     RefBox const& dual = stdDualProxyRefCoro();
+    lastStdDualProxyFrame.destroy();
     log.add("dual-proxy " + trace::intToString(dual.id));
 
     // 纯右值代理不引用 promise，何时转换都得到 boxOne。
@@ -1040,8 +1051,7 @@ int main() {
     compare("co_await lvalue uses the object in place",
             runAwaitsLvalue<Co2Lib, C::VoidTask>(co2AwaitsLvalue),
             runAwaitsLvalue<StdLib, S::VoidTask>(stdAwaitsLvalue));
-    auto const nativeReferenceGro =
-        compareMemberTicket(runCo2MemberTicket(), runStdMemberTicket());
+    auto const nativeReferenceGro = compareMemberTicket(runCo2MemberTicket());
     checkReferenceProxies(nativeReferenceGro);
     compare("proxy reference return and heterogeneous immovable return",
             runCo2ProxyAndHeterogeneous(), runStdProxyAndHeterogeneous());
