@@ -20,6 +20,27 @@ auto failsWithIncompleteHookInOtherTu()
 }
 CO2_END
 
+int waitIncompleteSyncOp(CrossTuIncompleteSyncOp& op) {
+    auto const res = co2::syncWait(op);
+    return res ? *res : -1;
+}
+
+int waitIncompleteConstSyncOp(CrossTuIncompleteSyncOp const& op) {
+    auto const res = co2::syncWait(op);
+    return res ? *res : -1;
+}
+
+bool waitIncompleteVoidSyncOp(CrossTuIncompleteVoidSyncOp& op) {
+    return co2::syncWait(op).has_value();
+}
+
+#if CO2_CPLUSPLUS >= 201703L
+int waitIncompleteImmovableSyncOp(CrossTuIncompleteImmovableSyncOp& op) {
+    auto const res = co2::syncWait(op);
+    return res ? res->value : -1;
+}
+#endif
+
 } // namespace explicit_inst_test
 
 template struct co2::Result<int>;

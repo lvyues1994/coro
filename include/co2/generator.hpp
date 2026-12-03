@@ -86,9 +86,6 @@ template <class Elem, std::size_t N> struct OwnedArrayStorage {
 
     alignas(Plain) unsigned char storage[N * sizeof(Plain)];
 
-    OwnedArrayStorage() noexcept {}
-    ~OwnedArrayStorage() { destroyPrefix(N); }
-
     template <class... Args> void constructAll(Args&&... args) {
         struct DestroyOnThrow {
             OwnedArrayStorage* target;
@@ -131,6 +128,24 @@ template <class Elem, std::size_t N> struct OwnedArrayStorage {
     }
     Plain const* end() const noexcept { return begin() + N; }
 
+  protected:
+    // 基类保持平凡默认析构，完整 N 个元素的析构放在最外层派生类 OwnedArray：若在派生类构造体
+    // 的 constructAll 中途抛异常，派生类生命周期尚未开始，仅由 DestroyOnThrow 逆序析构已构造
+    // 的前 built 个元素，避免基类子对象栈展开时再执行一次 destroyPrefix(N)。
+    OwnedArrayStorage() noexcept {}
+    ~OwnedArrayStorage() = default;
+    OwnedArrayStorage(OwnedArrayStorage const&) = delete;
+    OwnedArrayStorage& operator=(OwnedArrayStorage const&) = delete;
+
+    void destroyPrefix(std::size_t count) noexcept {
+        while (count != 0U) {
+            --count;
+            ::co2::detail::launderPointer(
+                reinterpret_cast<Plain*>(storage + count * sizeof(Plain)))
+                ->~Plain();
+        }
+    }
+
   private:
     void* slotAt(std::size_t const index) noexcept {
         return static_cast<void*>(storage + index * sizeof(Plain));
@@ -145,15 +160,6 @@ template <class Elem, std::size_t N> struct OwnedArrayStorage {
         return *::co2::detail::launderPointer(
             reinterpret_cast<Plain const*>(storage + index * sizeof(Plain)));
     }
-
-    void destroyPrefix(std::size_t count) noexcept {
-        while (count != 0U) {
-            --count;
-            ::co2::detail::launderPointer(
-                reinterpret_cast<Plain*>(storage + count * sizeof(Plain)))
-                ->~Plain();
-        }
-    }
 };
 
 template <class Elem, std::size_t N,
@@ -164,19 +170,25 @@ struct OwnedArray : OwnedArrayStorage<Elem, N> {
     using Base = OwnedArrayStorage<Elem, N>;
 
     template <class... Args>
-    explicit OwnedArray(OwnedArrayElementsTag, Args&&... args) {
+    explicit OwnedArray(OwnedArrayElementsTag, Args&&... args) : Base{} {
         this->constructAll(std::forward<Args>(args)...);
     }
 
-    OwnedArray(OwnedArray const& other) {
+    OwnedArray(OwnedArray const& other) : Base{} {
         this->copyFrom(other, std::make_index_sequence<N>{});
     }
 
     OwnedArray(OwnedArray&& other) noexcept(
         IsNothrowConstructible<typename Base::Plain,
-                               typename Base::RvalueElemSource>::value) {
+                               typename Base::RvalueElemSource>::value)
+        : Base{} {
         this->moveFrom(other, std::make_index_sequence<N>{});
     }
+
+    OwnedArray& operator=(OwnedArray const&) = delete;
+    OwnedArray& operator=(OwnedArray&&) = delete;
+
+    ~OwnedArray() { this->destroyPrefix(N); }
 };
 
 template <class Elem, std::size_t N>
@@ -184,7 +196,7 @@ struct OwnedArray<Elem, N, false> : OwnedArrayStorage<Elem, N> {
     using Base = OwnedArrayStorage<Elem, N>;
 
     template <class... Args>
-    explicit OwnedArray(OwnedArrayElementsTag, Args&&... args) {
+    explicit OwnedArray(OwnedArrayElementsTag, Args&&... args) : Base{} {
         this->constructAll(std::forward<Args>(args)...);
     }
 
@@ -192,9 +204,15 @@ struct OwnedArray<Elem, N, false> : OwnedArrayStorage<Elem, N> {
 
     OwnedArray(OwnedArray&& other) noexcept(
         IsNothrowConstructible<typename Base::Plain,
-                               typename Base::RvalueElemSource>::value) {
+                               typename Base::RvalueElemSource>::value)
+        : Base{} {
         this->moveFrom(other, std::make_index_sequence<N>{});
     }
+
+    OwnedArray& operator=(OwnedArray const&) = delete;
+    OwnedArray& operator=(OwnedArray&&) = delete;
+
+    ~OwnedArray() { this->destroyPrefix(N); }
 };
 
 template <class T, std::size_t N, std::size_t... Index>

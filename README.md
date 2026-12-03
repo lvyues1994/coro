@@ -80,6 +80,22 @@ int main() { return co2::syncWait(twice(21)) == 42 ? 0 : 1; }
 - awaitable 表达式里的**临时对象活不过挂起点**，只有 awaiter 本身被放进帧。awaiter
   不能借用表达式里其他临时对象；`Generator` 因此把 yield 的 prvalue 移进帧保存。
 - `operator co_await` 拼作 `operator_co_await`（C++20 构建下两种拼写都被查找）。
+- 对象返回类型下，`get_return_object()` 的标准规则与 `co2` 约定区分如下：现行 C++20/23 标准及
+  工作草案 `[dcl.fct.def.coroutine]/7` 仅规定 `promise.get_return_object()` 先于
+  `initial_suspend()` 求值；异型/引用返回对象的延后转换（`return gro;`，按 `[stmt.return]/2`
+  执行复制初始化、不含 `explicit` 构造）属于仍在审议中的 **CWG 2563**（2025-05 提议决议，GCC 15、
+  MSVC、Clang trunk 已按此实现），并非既定标准。`co2` 对引用形式的 `get_return_object()` 采用
+  **直接初始化**（`explicit` 构造函数同样可用；当场构造时保留原引用的值类别与 cv 限定）：当返回类型可搬出、
+  交付搬运为 `noexcept`，且析构平凡或“构造返回对象 + `initial_suspend()` 挂起前各步”均为
+  `noexcept` 且 awaiter 可内联入槽时，在 `initial_suspend` 之前直接从该引用构造返回对象；
+  异型可快照代理若不满足上述无异常条件（或 C++17 起返回类型自身不可移动也不可复制），则退回在
+  `initial_suspend` 前保存代理快照（内置数组引用退化为首元素指针，底层数组元素须活到返回对象构造
+  完成，返回对象也不得保存已失效的来源地址）、在 `initial_suspend` 后原位直接初始化返回对象（从快照
+  副本优先按右值构造，没有可用的右值构造时再按左值、`const` 左值）；
+  `promise_type` 或其基类引用、同型非平凡引用及不可拷贝/仅前置声明代理则由编译期断言强制满足上述
+  无异常条件（异型返回下同时禁止按值返回 `promise_type` 或其基类，避免切片或临时副本悬空）。若自定义
+  `initial_suspend` 的 `await_suspend` 或返回对象的代理转换构造已将帧句柄发布给其他线程并发执行，
+  则视为已完成所有权移交，不得再向外抛出异常。
 - 掉出没有 `return_void` 的协程末尾是运行时契约违规，而不是 UB。
 
 ## 返回类型

@@ -62,6 +62,37 @@ CrossTuIncompleteFailureSource& MovableFromIncompleteFailureReturn::promise_type
     return globalCrossTuIncompleteFailureSource;
 }
 
+struct CrossTuIncompleteSyncOp {
+    int number;
+};
+
+CrossTuIntSyncAwaiter operator_co_await(CrossTuIncompleteSyncOp& op) noexcept {
+    return CrossTuIntSyncAwaiter{op.number + 1};
+}
+
+CrossTuIntSyncAwaiter operator_co_await(CrossTuIncompleteSyncOp const& op) noexcept {
+    return CrossTuIntSyncAwaiter{op.number + 2};
+}
+
+struct CrossTuIncompleteVoidSyncOp {
+    int touched{};
+};
+
+CrossTuVoidSyncAwaiter operator_co_await(CrossTuIncompleteVoidSyncOp& op) noexcept {
+    return CrossTuVoidSyncAwaiter{&op.touched};
+}
+
+#if CO2_CPLUSPLUS >= 201703L
+struct CrossTuIncompleteImmovableSyncOp {
+    int number;
+};
+
+CrossTuImmovableSyncAwaiter
+operator_co_await(CrossTuIncompleteImmovableSyncOp& op) noexcept {
+    return CrossTuImmovableSyncAwaiter{op.number + 3};
+}
+#endif
+
 } // namespace explicit_inst_test
 
 int main() {
@@ -108,6 +139,19 @@ int main() {
     if (not ownerB.has_value() || ownerB->value != 62) return EXIT_FAILURE;
 
     if (failsWithIncompleteHookInOtherTu().value != 8) return EXIT_FAILURE;
+
+    CrossTuIncompleteSyncOp syncOp{40};
+    if (waitIncompleteSyncOp(syncOp) != 41) return EXIT_FAILURE;
+    if (waitIncompleteConstSyncOp(syncOp) != 42) return EXIT_FAILURE;
+
+    CrossTuIncompleteVoidSyncOp voidOp{};
+    if (not waitIncompleteVoidSyncOp(voidOp) || voidOp.touched != 1)
+        return EXIT_FAILURE;
+
+#if CO2_CPLUSPLUS >= 201703L
+    CrossTuIncompleteImmovableSyncOp immOp{50};
+    if (waitIncompleteImmovableSyncOp(immOp) != 53) return EXIT_FAILURE;
+#endif
 
     std::cout << "explicit instantiation and cross-TU tests passed\n";
     return 0;

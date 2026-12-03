@@ -26,35 +26,59 @@ template <class P> struct IsCoroutineHandle<coroutine_handle<P>> : std::true_typ
 template <int N> struct Rank : Rank<N - 1> {};
 template <> struct Rank<0> {};
 
+#if CO2_CPLUSPLUS >= 201703L
+template <class Result, bool ExprNoexcept>
+struct IsNothrowReturn : std::integral_constant<bool, ExprNoexcept> {};
+#else
+template <class Result, bool ExprNoexcept,
+          bool ByValue = not std::is_void<Result>::value &&
+                         not std::is_reference<Result>::value>
+struct IsNothrowReturn : std::integral_constant<bool, ExprNoexcept> {};
+
+template <class Result, bool ExprNoexcept>
+struct IsNothrowReturn<Result, ExprNoexcept, true>
+    : std::integral_constant<
+          bool, ExprNoexcept && IsNothrowCopyInitializable<Result, Result>::value> {};
+#endif
+
 template <class Awaitable>
-auto toAwaiter(Awaitable&& awaitable, Rank<4>)
+auto toAwaiter(Awaitable&& awaitable, Rank<4>) noexcept(
+    IsNothrowReturn<decltype(std::forward<Awaitable>(awaitable).operator_co_await()),
+                    noexcept(std::forward<Awaitable>(awaitable).operator_co_await())>::value)
     -> decltype(std::forward<Awaitable>(awaitable).operator_co_await()) {
     return std::forward<Awaitable>(awaitable).operator_co_await();
 }
 
 #if defined(__cpp_impl_coroutine)
 template <class Awaitable>
-auto toAwaiter(Awaitable&& awaitable, Rank<3>)
+auto toAwaiter(Awaitable&& awaitable, Rank<3>) noexcept(
+    IsNothrowReturn<decltype(std::forward<Awaitable>(awaitable).operator co_await()),
+                    noexcept(std::forward<Awaitable>(awaitable).operator co_await())>::value)
     -> decltype(std::forward<Awaitable>(awaitable).operator co_await()) {
     return std::forward<Awaitable>(awaitable).operator co_await();
 }
 #endif
 
 template <class Awaitable>
-auto toAwaiter(Awaitable&& awaitable, Rank<2>)
+auto toAwaiter(Awaitable&& awaitable, Rank<2>) noexcept(
+    IsNothrowReturn<decltype(operator_co_await(std::forward<Awaitable>(awaitable))),
+                    noexcept(operator_co_await(std::forward<Awaitable>(awaitable)))>::value)
     -> decltype(operator_co_await(std::forward<Awaitable>(awaitable))) {
     return operator_co_await(std::forward<Awaitable>(awaitable));
 }
 
 #if defined(__cpp_impl_coroutine)
 template <class Awaitable>
-auto toAwaiter(Awaitable&& awaitable, Rank<1>)
+auto toAwaiter(Awaitable&& awaitable, Rank<1>) noexcept(
+    IsNothrowReturn<decltype(operator co_await(std::forward<Awaitable>(awaitable))),
+                    noexcept(operator co_await(std::forward<Awaitable>(awaitable)))>::value)
     -> decltype(operator co_await(std::forward<Awaitable>(awaitable))) {
     return operator co_await(std::forward<Awaitable>(awaitable));
 }
 #endif
 
-template <class Awaitable> Awaitable&& toAwaiter(Awaitable&& awaitable, Rank<0>) {
+template <class Awaitable>
+Awaitable&& toAwaiter(Awaitable&& awaitable, Rank<0>) noexcept {
     return std::forward<Awaitable>(awaitable);
 }
 
@@ -65,7 +89,11 @@ template <class Awaitable> Awaitable&& toAwaiter(Awaitable&& awaitable, Rank<0>)
 // 依赖查找，awaitable 所在命名空间里碰巧同名的函数会混进候选，甚至胜出，等待的结果
 // 就变了。非成员 operator_co_await 是有意经 ADL 查找的扩展点，不在此列。
 template <class Awaitable>
-auto getAwaiter(Awaitable&& awaitable)
+auto getAwaiter(Awaitable&& awaitable) noexcept(
+    IsNothrowReturn<
+        decltype(::co2::detail::toAwaiter(std::forward<Awaitable>(awaitable), Rank<4>{})),
+        noexcept(::co2::detail::toAwaiter(std::forward<Awaitable>(awaitable),
+                                          Rank<4>{}))>::value)
     -> decltype(::co2::detail::toAwaiter(std::forward<Awaitable>(awaitable), Rank<4>{})) {
     return ::co2::detail::toAwaiter(std::forward<Awaitable>(awaitable), Rank<4>{});
 }
@@ -81,13 +109,16 @@ auto getAwaiter(Awaitable&& awaitable)
 template <class Awaiter> struct AwaiterRef {
     explicit AwaiterRef(Awaiter& awaiter) noexcept : target{std::addressof(awaiter)} {}
 
-    auto await_ready()
+    auto await_ready() noexcept(
+        noexcept(static_cast<bool>(std::declval<Awaiter&>().await_ready())))
         -> decltype(static_cast<bool>(std::declval<Awaiter&>().await_ready())) {
         return static_cast<bool>(target->await_ready());
     }
 
     template <class Handle>
-    auto await_suspend(Handle const handle)
+    auto await_suspend(Handle const handle) noexcept(
+        IsNothrowReturn<decltype(std::declval<Awaiter&>().await_suspend(handle)),
+                        noexcept(std::declval<Awaiter&>().await_suspend(handle))>::value)
         -> decltype(std::declval<Awaiter&>().await_suspend(handle)) {
         return target->await_suspend(handle);
     }
@@ -192,7 +223,8 @@ template <class Result> struct SuspendKind;
 template <> struct SuspendKind<void> {
     template <class Awaiter, class Promise>
     static SuspendOutcome apply(Awaiter& awaiter,
-                                coroutine_handle<Promise> const handle) {
+                                coroutine_handle<Promise> const handle) noexcept(
+        noexcept(awaiter.await_suspend(handle))) {
         awaiter.await_suspend(handle);
         return SuspendOutcome{true, nullptr};
     }
@@ -201,7 +233,8 @@ template <> struct SuspendKind<void> {
 template <> struct SuspendKind<bool> {
     template <class Awaiter, class Promise>
     static SuspendOutcome apply(Awaiter& awaiter,
-                                coroutine_handle<Promise> const handle) {
+                                coroutine_handle<Promise> const handle) noexcept(
+        noexcept(awaiter.await_suspend(handle))) {
         // 返回 false：不算挂起，协程立即恢复。
         return SuspendOutcome{awaiter.await_suspend(handle), nullptr};
     }
@@ -210,7 +243,8 @@ template <> struct SuspendKind<bool> {
 template <class Target> struct SuspendKind<coroutine_handle<Target>> {
     template <class Awaiter, class Promise>
     static SuspendOutcome apply(Awaiter& awaiter,
-                                coroutine_handle<Promise> const handle) {
+                                coroutine_handle<Promise> const handle) noexcept(
+        noexcept(awaiter.await_suspend(handle))) {
         coroutine_handle<> const next = awaiter.await_suspend(handle);
         // 对空句柄 resume() 是未定义行为，这里报告为契约违规。
         CO2_CONTRACT_CHECK(next);
@@ -234,7 +268,9 @@ struct IsValidSuspendResult
 
 // 调用 await_suspend 并解释其返回值。返回类型只能是 void、bool 或 coroutine_handle<Z>。
 template <class Awaiter, class Promise>
-SuspendOutcome suspendWith(Awaiter& awaiter, coroutine_handle<Promise> const handle) {
+SuspendOutcome suspendWith(Awaiter& awaiter,
+                           coroutine_handle<Promise> const handle) noexcept(
+    noexcept(awaiter.await_suspend(handle))) {
     using RawResult = decltype(awaiter.await_suspend(handle));
     static_assert(IsValidSuspendResult<RawResult>::value,
                   "await_suspend must return void, bool, or coroutine_handle<Z>");

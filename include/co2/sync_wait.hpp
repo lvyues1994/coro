@@ -124,40 +124,104 @@ using AwaitResultOf = typename AwaitedValue<
     decltype(std::declval<AwaiterOf<Awaitable>&>().await_resume())>::type;
 
 // 把任意 awaitable 包成 Task：syncWait(whenAll(...)) 这类用法多一个帧。左值 awaitable
-// 以引用形式捕获，免去对 move-only 对象（如 JoinHandle）的拷贝。
+// 以引用形式捕获，免去对 move-only 对象（如 JoinHandle）的拷贝；右值 awaitable 通过
+// CapturedSyncWaitAwaitable 以圆括号直接初始化拥有，兼容仅提供 explicit 移动构造或
+// CopyOnly 的右值 awaitable。
+enum class SyncWaitCaptureKind : unsigned char {
+    borrowRef,
+    directMove,
+    copyConstRef
+};
+
+template <class Awaitable, bool IsLvalue = std::is_lvalue_reference<Awaitable>::value>
+struct SelectSyncWaitCaptureKind {
+    static constexpr SyncWaitCaptureKind value = SyncWaitCaptureKind::borrowRef;
+    static constexpr bool capturable = true;
+};
+
+template <class Awaitable> struct SelectSyncWaitCaptureKind<Awaitable, false> {
+    using Raw = typename std::remove_reference<Awaitable>::type;
+    using PlainRaw = typename std::remove_cv<Raw>::type;
+    static constexpr bool directMove = CanDirectConstructFrom<Raw, Awaitable&&>::value;
+    static constexpr bool copyConstRef =
+        not directMove && std::is_constructible<Raw, PlainRaw const&>::value;
+    static constexpr SyncWaitCaptureKind value =
+        directMove     ? SyncWaitCaptureKind::directMove
+        : copyConstRef ? SyncWaitCaptureKind::copyConstRef
+                       : SyncWaitCaptureKind::borrowRef;
+    static constexpr bool capturable = directMove || copyConstRef;
+};
+
+template <class Awaitable,
+          SyncWaitCaptureKind Kind = SelectSyncWaitCaptureKind<Awaitable>::value>
+struct CapturedSyncWaitAwaitable {
+    Awaitable&& ref;
+    explicit CapturedSyncWaitAwaitable(Awaitable&& awaitable) noexcept
+        : ref{std::forward<Awaitable>(awaitable)} {}
+    CapturedSyncWaitAwaitable(CapturedSyncWaitAwaitable&& other) noexcept
+        : ref{std::forward<Awaitable>(other.ref)} {}
+    Awaitable&& get() noexcept { return std::forward<Awaitable>(ref); }
+};
+
+template <class Awaitable>
+struct CapturedSyncWaitAwaitable<Awaitable, SyncWaitCaptureKind::directMove> {
+    using Raw = typename std::remove_reference<Awaitable>::type;
+    Raw owned;
+    explicit CapturedSyncWaitAwaitable(Awaitable&& awaitable)
+        : owned(std::forward<Awaitable>(awaitable)) {}
+    CapturedSyncWaitAwaitable(CapturedSyncWaitAwaitable&& other) noexcept(
+        IsNothrowConstructible<Raw, Awaitable&&>::value)
+        : owned(static_cast<Awaitable&&>(other.owned)) {}
+    Awaitable&& get() noexcept { return static_cast<Awaitable&&>(owned); }
+};
+
+template <class Awaitable>
+struct CapturedSyncWaitAwaitable<Awaitable, SyncWaitCaptureKind::copyConstRef> {
+    using Raw = typename std::remove_reference<Awaitable>::type;
+    using PlainRaw = typename std::remove_cv<Raw>::type;
+    Raw owned;
+    explicit CapturedSyncWaitAwaitable(Awaitable&& awaitable)
+        : owned(static_cast<PlainRaw const&>(awaitable)) {}
+    CapturedSyncWaitAwaitable(CapturedSyncWaitAwaitable&& other) noexcept(
+        IsNothrowConstructible<Raw, PlainRaw const&>::value)
+        : owned(static_cast<PlainRaw const&>(other.owned)) {}
+    Awaitable&& get() noexcept { return static_cast<Awaitable&&>(owned); }
+};
+
 template <class R, class Awaitable>
-auto awaitableToTask(Awaitable awaitable)
+auto awaitableToTask(CapturedSyncWaitAwaitable<Awaitable> awaitable)
     CO2_BEG((Task<R>), (awaitable), ResultStorage<R> result;) {
-    CO2_AWAIT_SET(result, std::forward<Awaitable>(awaitable));
+    CO2_AWAIT_SET(result, awaitable.get());
     CO2_RETURN(result.moveOrCopy());
 }
 CO2_END
 
 template <class Awaitable>
-auto awaitableToVoidTask(Awaitable awaitable) CO2_BEG(Task<void>, (awaitable)) {
-    CO2_AWAIT(std::forward<Awaitable>(awaitable));
+auto awaitableToVoidTask(CapturedSyncWaitAwaitable<Awaitable> awaitable)
+    CO2_BEG(Task<void>, (awaitable)) {
+    CO2_AWAIT(awaitable.get());
 }
 CO2_END
 
 template <class R, class Awaitable>
 Task<R> wrapAwaitable(Awaitable&& awaitable, std::false_type) {
     return ::co2::detail::awaitableToTask<R, Awaitable>(
-        std::forward<Awaitable>(awaitable));
+        CapturedSyncWaitAwaitable<Awaitable>(std::forward<Awaitable>(awaitable)));
 }
 
 template <class R, class Awaitable>
 Task<void> wrapAwaitable(Awaitable&& awaitable, std::true_type) {
     return ::co2::detail::awaitableToVoidTask<Awaitable>(
-        std::forward<Awaitable>(awaitable));
+        CapturedSyncWaitAwaitable<Awaitable>(std::forward<Awaitable>(awaitable)));
 }
 
 #if CO2_CPLUSPLUS >= 201703L
 template <class Awaited, class Awaiter> struct DirectEmplaceAwaiterRef {
     LateInit<Awaiter>* holder{};
-    optional<Awaited>* destination{};
+    RootResult<Awaited>* destination{};
 
     explicit DirectEmplaceAwaiterRef(LateInit<Awaiter>* const holder_,
-                                     optional<Awaited>* const destination_) noexcept
+                                     RootResult<Awaited>* const destination_) noexcept
         : holder{holder_}, destination{destination_} {}
 
     DirectEmplaceAwaiterRef(DirectEmplaceAwaiterRef&& other) noexcept
@@ -186,34 +250,124 @@ template <class Awaited, class Awaiter> struct DirectEmplaceAwaiterRef {
         return holder->get().await_completion();
     }
 
-    void await_resume() {
+    void await_resume() { resumeInto(std::is_void<Awaited>{}); }
+
+  private:
+    void resumeInto(std::false_type) {
         OptionalAccess::emplaceFrom(
             *destination,
             [this]() -> decltype(auto) { return holder->get().await_resume(); });
     }
+
+    void resumeInto(std::true_type) {
+        holder->get().await_resume();
+        destination->emplace();
+    }
 };
 
 template <class Awaitable,
-          class Raw = typename std::remove_reference<Awaitable>::type,
-          bool Borrow = std::is_lvalue_reference<Awaitable>::value>
-struct SelectSyncWaitCapture {
-    using type = Awaitable&&;
+          SyncWaitCaptureKind Kind = SelectSyncWaitCaptureKind<Awaitable>::value>
+struct SyncWaitOperand {
+    Awaitable&& ref;
+    explicit SyncWaitOperand(Awaitable&& awaitable) noexcept
+        : ref{std::forward<Awaitable>(awaitable)} {}
+    Awaitable&& get() noexcept { return std::forward<Awaitable>(ref); }
 };
 
-template <class Awaitable, class Raw>
-struct SelectSyncWaitCapture<Awaitable, Raw, false> {
-    using type = typename std::conditional<
-        CanDirectConstructFrom<Raw, Awaitable&&>::value, Raw, Awaitable&&>::type;
+template <class Awaitable>
+struct SyncWaitOperand<Awaitable, SyncWaitCaptureKind::directMove> {
+    using Raw = typename std::remove_reference<Awaitable>::type;
+    Raw owned;
+    explicit SyncWaitOperand(Awaitable&& awaitable)
+        : owned(std::forward<Awaitable>(awaitable)) {}
+    Awaitable&& get() noexcept { return static_cast<Awaitable&&>(owned); }
 };
 
-template <class Awaited, class Awaitable, class Awaiter>
-auto driveDirectEmplaceAwaitable(
-    typename SelectSyncWaitCapture<Awaitable>::type awaitable,
-    LateInit<Awaiter>& holder, optional<Awaited>& destination)
+template <class Awaitable>
+struct SyncWaitOperand<Awaitable, SyncWaitCaptureKind::copyConstRef> {
+    using Raw = typename std::remove_reference<Awaitable>::type;
+    using PlainRaw = typename std::remove_cv<Raw>::type;
+    Raw owned;
+    explicit SyncWaitOperand(Awaitable&& awaitable)
+        : owned(static_cast<PlainRaw const&>(awaitable)) {}
+    Awaitable&& get() noexcept { return static_cast<Awaitable&&>(owned); }
+};
+
+template <class RawAwaiter> struct DirectAwaiterTraits {
+    using Stored = typename std::remove_cv<RawAwaiter>::type;
+
+    template <class Awaitable>
+    static void emplace(LateInit<Stored>& holder, Awaitable&& awaitable) {
+        holder.emplaceFrom([&]() -> decltype(auto) {
+            return ::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable));
+        });
+    }
+};
+
+template <class U> struct DirectAwaiterTraits<U&> {
+    using Stored = AwaiterRef<U>;
+
+    template <class Awaitable>
+    static void emplace(LateInit<Stored>& holder, Awaitable&& awaitable) {
+        holder.emplaceFrom([&]() {
+            return Stored(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable)));
+        });
+    }
+};
+
+template <class U, class PlainU = typename std::remove_cv<U>::type,
+          int Mode = CanDirectConstructFrom<PlainU, U&&>::value            ? 0
+                     : std::is_constructible<PlainU, PlainU const&>::value ? 1
+                                                                           : 2>
+struct DirectRvalueAwaiterTraits {
+    using Stored = PlainU;
+
+    template <class Awaitable>
+    static void emplace(LateInit<Stored>& holder, Awaitable&& awaitable) {
+        holder.emplaceFrom([&]() -> decltype(auto) {
+            return ::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable));
+        });
+    }
+};
+
+template <class U, class PlainU> struct DirectRvalueAwaiterTraits<U, PlainU, 1> {
+    using Stored = PlainU;
+
+    template <class Awaitable>
+    static void emplace(LateInit<Stored>& holder, Awaitable&& awaitable) {
+        holder.emplaceFrom([&]() -> PlainU const& {
+            return ::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable));
+        });
+    }
+};
+
+template <class U, class PlainU> struct DirectRvalueAwaiterTraits<U, PlainU, 2> {
+    using Stored = AwaiterRef<U>;
+
+    template <class Awaitable>
+    static void emplace(LateInit<Stored>& holder, Awaitable&& awaitable) {
+        holder.emplaceFrom([&]() {
+            U&& bound = ::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable));
+            return Stored(bound);
+        });
+    }
+};
+
+template <class U>
+struct DirectAwaiterTraits<U&&> : DirectRvalueAwaiterTraits<U> {};
+
+template <class Awaitable> struct CanWrapAwaiterInTask : std::true_type {};
+
+template <class U>
+struct CanWrapAwaiterInTask<U&&>
+    : CanDirectConstructFrom<typename std::remove_cv<U>::type, U&&> {};
+
+template <class Awaited, class Awaitable, class Traits,
+          class Awaiter = typename Traits::Stored>
+auto driveDirectEmplaceAwaitable(Awaitable&& awaitable, LateInit<Awaiter>& holder,
+                                 RootResult<Awaited>& destination)
     CO2_BEG(Task<void>, (awaitable, holder, destination)) {
-    holder.emplaceFrom([&]() -> decltype(auto) {
-        return ::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable));
-    });
+    Traits::emplace(holder, std::forward<Awaitable>(awaitable));
     CO2_AWAIT((DirectEmplaceAwaiterRef<Awaited, Awaiter>{
         std::addressof(holder), std::addressof(destination)}));
 }
@@ -229,33 +383,63 @@ RootResult<Awaited> syncWaitAwaitable(Awaitable&& awaitable, stop_token token,
 }
 
 template <class Awaited, class Awaitable>
-optional<Awaited> syncWaitAwaitable(Awaitable&& awaitable, stop_token token,
-                                    std::false_type) {
+optional<Awaited> syncWaitDirectImpl(Awaitable&& awaitable, stop_token token,
+                                     std::false_type) {
     return OptionalAccess::makeCustom<Awaited>([&](optional<Awaited>& destination) {
-        using Awaiter = AwaiterOf<Awaitable>;
+        using RawAwaiter =
+            decltype(::co2::detail::getAwaiter(std::declval<Awaitable>()));
+        using Traits = DirectAwaiterTraits<RawAwaiter>;
+        using Awaiter = typename Traits::Stored;
+        SyncWaitOperand<Awaitable> operand(std::forward<Awaitable>(awaitable));
         LateInit<Awaiter> awaiter;
-        auto driver = ::co2::detail::driveDirectEmplaceAwaitable<Awaited, Awaitable,
-                                                                 Awaiter>(
-            std::forward<Awaitable>(awaitable), awaiter, destination);
+        auto driver =
+            ::co2::detail::driveDirectEmplaceAwaitable<Awaited, Awaitable, Traits>(
+                operand.get(), awaiter, destination);
         static_cast<void>(::co2::syncWait(std::move(driver), std::move(token)));
     });
+}
+
+template <class Awaited, class Awaitable>
+RootResult<void> syncWaitDirectImpl(Awaitable&& awaitable, stop_token token,
+                                    std::true_type) {
+    RootResult<void> destination;
+    using RawAwaiter = decltype(::co2::detail::getAwaiter(std::declval<Awaitable>()));
+    using Traits = DirectAwaiterTraits<RawAwaiter>;
+    using Awaiter = typename Traits::Stored;
+    SyncWaitOperand<Awaitable> operand(std::forward<Awaitable>(awaitable));
+    LateInit<Awaiter> awaiter;
+    auto driver = ::co2::detail::driveDirectEmplaceAwaitable<void, Awaitable, Traits>(
+        operand.get(), awaiter, destination);
+    static_cast<void>(::co2::syncWait(std::move(driver), std::move(token)));
+    return destination;
+}
+
+template <class Awaited, class Awaitable>
+RootResult<Awaited> syncWaitAwaitable(Awaitable&& awaitable, stop_token token,
+                                      std::false_type) {
+    return ::co2::detail::syncWaitDirectImpl<Awaited>(
+        std::forward<Awaitable>(awaitable), std::move(token), std::is_void<Awaited>{});
 }
 #endif
 
 } // namespace detail
 
 // 任意 awaitable 的同步等待：在一个临时 Task 里 co_await 它。C++17 起若结果类型不能整体移动
-// （如 CopyOnly、不可移动对象、或同时含 CopyOnly 与 vector<unique_ptr> 的混合 tuple），将可移
-// 动的右值 awaitable 一并移入驱动 Task<void>，在其恢复点把 await_resume() 直接构造进返回的
-// optional 存储后再唤醒调用线程。
+// （如 CopyOnly、不可移动对象、或同时含 CopyOnly 与 vector<unique_ptr> 的混合 tuple），或右值
+// awaitable 自身不可移动也不可复制，则在阻塞栈帧上持有/借用 awaitable 并在恢复点把结果直接构造
+// 进返回的 optional 存储后再唤醒调用线程。
 template <class Awaitable, class = typename std::enable_if<not detail::IsTask<
                                typename std::decay<Awaitable>::type>::value>::type>
 detail::RootResult<detail::AwaitResultOf<Awaitable>> syncWait(Awaitable&& awaitable,
                                                               stop_token token = {}) {
     using Awaited = detail::AwaitResultOf<Awaitable>;
 #if CO2_CPLUSPLUS >= 201703L
+    using RawAwaiter = decltype(::co2::detail::getAwaiter(std::declval<Awaitable>()));
+    constexpr bool awaitableCapturable =
+        detail::SelectSyncWaitCaptureKind<Awaitable>::capturable;
     constexpr bool relocatable =
-        std::is_void<Awaited>::value || detail::CanMoveConstruct<Awaited>::value;
+        (std::is_void<Awaited>::value || detail::CanMoveConstruct<Awaited>::value) &&
+        awaitableCapturable && detail::CanWrapAwaiterInTask<RawAwaiter>::value;
     return ::co2::detail::syncWaitAwaitable<Awaited>(
         std::forward<Awaitable>(awaitable), std::move(token),
         std::integral_constant<bool, relocatable>{});

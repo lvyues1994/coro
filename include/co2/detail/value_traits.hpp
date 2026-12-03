@@ -40,6 +40,30 @@ template <class T>
 using IsNothrowCopyConstructible = IsNothrowConstructible<
     T, typename std::add_lvalue_reference<typename std::add_const<T>::type>::type>;
 
+template <class T> void acceptCopyInit(T) noexcept;
+
+template <class Target, class Arg,
+          bool CanPassByValue = not std::is_void<Target>::value &&
+                                not std::is_array<Target>::value &&
+                                not std::is_function<Target>::value,
+          class = void>
+struct IsCopyInitializable : std::false_type {};
+
+template <class Target, class Arg>
+struct IsCopyInitializable<
+    Target, Arg, true,
+    decltype(::co2::detail::acceptCopyInit<Target>(std::declval<Arg>()))>
+    : std::true_type {};
+
+template <class Target, class Arg,
+          bool Valid = IsCopyInitializable<Target, Arg>::value>
+struct IsNothrowCopyInitializable : std::false_type {};
+
+template <class Target, class Arg>
+struct IsNothrowCopyInitializable<Target, Arg, true>
+    : std::integral_constant<
+          bool, noexcept(::co2::detail::acceptCopyInit<Target>(std::declval<Arg>()))> {};
+
 template <bool...> struct BoolPack {};
 
 template <bool... Values>

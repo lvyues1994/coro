@@ -68,7 +68,8 @@ if(CO2_TEST_NO_EXCEPTIONS)
 else()
     # 这一个测的是"带着异常的错误被取两次"，没有异常时无从谈起。
     list(APPEND co2_contract_violation_test_sources
-         task_error_taken_twice_contract_violation_test.cpp)
+         task_error_taken_twice_contract_violation_test.cpp
+         resume_during_ramp_unwind_contract_violation_test.cpp)
 endif()
 
 # 构建测试用的 C++ 标准。库的最低要求是 14，默认就测它；CI 另以 17 / 20 / 23 各跑一遍，
@@ -151,6 +152,10 @@ foreach(co2_variant IN LISTS co2_regression_guard_variants)
     add_executable(${co2_test_target} regression_guard_tests.cpp)
     co2_configure_test_target(${co2_test_target})
     target_compile_options(${co2_test_target} PRIVATE ${co2_variant_option})
+    if(co2_variant_name STREQUAL "no-elide")
+        target_compile_definitions(${co2_test_target}
+                                   PRIVATE CO2_TEST_NO_ELIDE_CONSTRUCTORS=1)
+    endif()
     add_test(NAME ${co2_test_target} COMMAND ${co2_test_target})
 endforeach()
 
@@ -174,7 +179,14 @@ set(co2_compile_fail_test_sources
     generator_const_rvalue_of_move_only_compile_fail_test.cpp
     sync_wait_array_result_compile_fail_test.cpp
     as_result_array_result_compile_fail_test.cpp
-    when_all_range_copy_only_compile_fail_test.cpp)
+    when_all_range_copy_only_compile_fail_test.cpp
+    promise_by_value_gro_compile_fail_test.cpp
+    promise_base_by_value_gro_compile_fail_test.cpp
+    immovable_return_promise_ref_gro_compile_fail_test.cpp
+    promise_ref_throwing_op_co_await_compile_fail_test.cpp
+    promise_ref_throwing_awaiter_move_compile_fail_test.cpp
+    promise_ref_throwing_return_ctor_compile_fail_test.cpp
+    promise_ref_overload_await_suspend_compile_fail_test.cpp)
 
 foreach(co2_test_source IN LISTS co2_compile_fail_test_sources)
     co2_test_target_name("${co2_test_source}" co2_test_target)

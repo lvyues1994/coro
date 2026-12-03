@@ -3413,7 +3413,7 @@ auto movesOwnerDuringRun(co2::Task<int>& source, co2::Task<int>& dest)
 }
 CO2_END
 
-// ---- #3：runRamp 三步解耦（CopyOnly 左值引用来源类别与 unique_ptr -> CopyOnly） ----
+// ---- #3：runRamp 引用来源当场直接转换 vs 纯右值来源物化后构造（CopyOnly 来源类别与 unique_ptr -> CopyOnly） ----
 struct CopyOnlyRampSource {
     int value{17};
     CopyOnlyRampSource() = default;
@@ -3437,6 +3437,48 @@ struct RampCategoryTarget {
 };
 
 auto makesRampCategoryTarget() CO2_BEG(RampCategoryTarget, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+struct RampRrefCategoryTarget {
+    int tag{};
+    RampRrefCategoryTarget(CopyOnlyRampSource&&) noexcept : tag{1} {}
+    RampRrefCategoryTarget(CopyOnlyRampSource const&) noexcept : tag{2} {}
+
+    struct promise_type {
+        CopyOnlyRampSource source{};
+        CopyOnlyRampSource&& get_return_object() noexcept { return std::move(source); }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesRampRrefCategoryTarget() CO2_BEG(RampRrefCategoryTarget, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+struct RampPrvalueCategoryTarget {
+    int tag{};
+    RampPrvalueCategoryTarget(CopyOnlyRampSource&&) noexcept : tag{1} {}
+    RampPrvalueCategoryTarget(CopyOnlyRampSource const&) noexcept : tag{2} {}
+
+    struct promise_type {
+        CopyOnlyRampSource get_return_object() noexcept {
+            CopyOnlyRampSource const src{};
+            return src;
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesRampPrvalueCategoryTarget() CO2_BEG(RampPrvalueCategoryTarget, ()) {
     CO2_RETURN();
 }
 CO2_END
@@ -3727,8 +3769,10 @@ void independentAuditRoundFourGuardsHold() {
         CHECK(static_cast<bool>(dest));
     }
 
-    // #3：runRamp 三步解耦
-    CHECK(makesRampCategoryTarget().tag == 1);
+    // #3：runRamp 引用来源当场直接转换 vs 纯右值来源物化后构造
+    CHECK(makesRampCategoryTarget().tag == 2);
+    CHECK(makesRampRrefCategoryTarget().tag == 1);
+    CHECK(makesRampPrvalueCategoryTarget().tag == 1);
     CHECK(makesCopyOnlyFromUniquePtr().value == 7);
 
     // #4：分配失败返回对象保持隐式转换语义
@@ -4842,6 +4886,1672 @@ void independentAuditRoundSevenGuardsHold() {
 
 } // namespace audit_round7
 
+// ===========================================================================
+// 第八轮（A-1 elements_of 右值数组异常展开零二次析构 & A-2 promise_type 引用当场转换）
+// ===========================================================================
+namespace audit_round8 {
+
+#if CO2_HAS_EXCEPTIONS
+int liveOwnedArrayElems = 0;
+int nextOwnedArrayInitId = 0;
+int ownedArrayStepCounter = 0;
+int ownedArrayThrowAtStep = -1;
+std::vector<int>* ownedArrayDestroyLog = nullptr;
+
+struct ThrowingOwnedArrayElem {
+    static constexpr unsigned int kLiveMagic = 0xC02A11EEU;
+    static constexpr unsigned int kDeadMagic = 0xDEADDEADU;
+
+    unsigned int magic{kLiveMagic};
+    int id{};
+    std::unique_ptr<int> heapPayload;
+
+    ThrowingOwnedArrayElem()
+        : id{nextOwnedArrayInitId++}, heapPayload{new int{id + 100}} {
+        ++liveOwnedArrayElems;
+    }
+
+    ThrowingOwnedArrayElem(ThrowingOwnedArrayElem&& other)
+        : id{other.id}, heapPayload{} {
+        CHECK(other.magic == kLiveMagic);
+        if (++ownedArrayStepCounter == ownedArrayThrowAtStep) {
+            throw 701;
+        }
+        heapPayload.reset(new int{other.heapPayload ? *other.heapPayload : id});
+        ++liveOwnedArrayElems;
+    }
+
+    ThrowingOwnedArrayElem(ThrowingOwnedArrayElem const&) = delete;
+    ThrowingOwnedArrayElem& operator=(ThrowingOwnedArrayElem const&) = delete;
+    ThrowingOwnedArrayElem& operator=(ThrowingOwnedArrayElem&&) = delete;
+
+    ~ThrowingOwnedArrayElem() {
+        CHECK(magic == kLiveMagic);
+        magic = kDeadMagic;
+        --liveOwnedArrayElems;
+        if (ownedArrayDestroyLog != nullptr) ownedArrayDestroyLog->push_back(id);
+    }
+};
+
+struct ThrowingCopyOnlyOwnedArrayElem {
+    static constexpr unsigned int kLiveMagic = 0xC02B22EEU;
+    static constexpr unsigned int kDeadMagic = 0xDEAD2222U;
+
+    unsigned int magic{kLiveMagic};
+    int id{};
+    std::unique_ptr<int> heapPayload;
+
+    ThrowingCopyOnlyOwnedArrayElem()
+        : id{nextOwnedArrayInitId++}, heapPayload{new int{id + 200}} {
+        ++liveOwnedArrayElems;
+    }
+
+    ThrowingCopyOnlyOwnedArrayElem(ThrowingCopyOnlyOwnedArrayElem const& other)
+        : id{other.id}, heapPayload{} {
+        CHECK(other.magic == kLiveMagic);
+        if (++ownedArrayStepCounter == ownedArrayThrowAtStep) {
+            throw 702;
+        }
+        heapPayload.reset(new int{*other.heapPayload});
+        ++liveOwnedArrayElems;
+    }
+
+    ThrowingCopyOnlyOwnedArrayElem(ThrowingCopyOnlyOwnedArrayElem&&) = delete;
+    ThrowingCopyOnlyOwnedArrayElem& operator=(ThrowingCopyOnlyOwnedArrayElem const&) = delete;
+    ThrowingCopyOnlyOwnedArrayElem& operator=(ThrowingCopyOnlyOwnedArrayElem&&) = delete;
+
+    ~ThrowingCopyOnlyOwnedArrayElem() {
+        CHECK(magic == kLiveMagic);
+        magic = kDeadMagic;
+        --liveOwnedArrayElems;
+        if (ownedArrayDestroyLog != nullptr) ownedArrayDestroyLog->push_back(id);
+    }
+};
+
+auto yieldsThrowingRvalueArray()
+    CO2_BEG(co2::Generator<ThrowingOwnedArrayElem const&>, (),
+            ThrowingOwnedArrayElem arr[3]{};) {
+    CO2_YIELD(co2::elements_of(std::move(arr)));
+}
+CO2_END
+#endif
+
+// ---- A-2：get_return_object() 返回可拷贝/不可拷贝 promise 自身的 & / const& / && ----
+int copyablePromiseCopies = 0;
+int copyablePromiseMoves = 0;
+int copyablePromiseReturnMoves = 0;
+void const* lastConstructedPromiseAddress = nullptr;
+
+enum class PromiseRefKind { lref, constRef, rref };
+
+template <PromiseRefKind Kind> struct CopyablePromiseRefTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    Handle handle{};
+
+    explicit CopyablePromiseRefTask(promise_type& p) noexcept
+        : handle{Handle::from_promise(p)} {}
+
+    explicit CopyablePromiseRefTask(promise_type const& p) noexcept
+        : handle{Handle::from_promise(const_cast<promise_type&>(p))} {}
+
+    CopyablePromiseRefTask(CopyablePromiseRefTask&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+        ++copyablePromiseReturnMoves;
+    }
+    CopyablePromiseRefTask(CopyablePromiseRefTask const&) = delete;
+    CopyablePromiseRefTask& operator=(CopyablePromiseRefTask const&) = delete;
+    CopyablePromiseRefTask& operator=(CopyablePromiseRefTask&&) = delete;
+
+    ~CopyablePromiseRefTask() {
+        if (handle) handle.destroy();
+    }
+
+    struct promise_type {
+        int storedValue{7};
+
+        promise_type() noexcept { lastConstructedPromiseAddress = this; }
+        promise_type(promise_type const& other) noexcept
+            : storedValue{other.storedValue} {
+            ++copyablePromiseCopies;
+        }
+        promise_type(promise_type&& other) noexcept : storedValue{other.storedValue} {
+            ++copyablePromiseMoves;
+        }
+
+        typename std::conditional<
+            Kind == PromiseRefKind::lref, promise_type&,
+            typename std::conditional<Kind == PromiseRefKind::constRef,
+                                      promise_type const&,
+                                      promise_type&&>::type>::type
+        get_return_object() noexcept {
+            return selectSelf(std::integral_constant<PromiseRefKind, Kind>{});
+        }
+
+        promise_type& selectSelf(
+            std::integral_constant<PromiseRefKind, PromiseRefKind::lref>) noexcept {
+            return *this;
+        }
+        promise_type const& selectSelf(
+            std::integral_constant<PromiseRefKind, PromiseRefKind::constRef>)
+            const noexcept {
+            return *this;
+        }
+        promise_type&& selectSelf(
+            std::integral_constant<PromiseRefKind, PromiseRefKind::rref>) noexcept {
+            return std::move(*this);
+        }
+
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(int const v) noexcept { storedValue = v; }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+// 覆盖 ce4411d copySnapshotOnly 曾扩大的路径：禁移动但可复制的 promise_type 返回 promise_type&&
+struct CopyOnlyPromiseRrefTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    Handle handle{};
+
+    explicit CopyOnlyPromiseRrefTask(promise_type const& p) noexcept
+        : handle{Handle::from_promise(const_cast<promise_type&>(p))} {}
+
+    CopyOnlyPromiseRrefTask(CopyOnlyPromiseRrefTask&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    CopyOnlyPromiseRrefTask(CopyOnlyPromiseRrefTask const&) = delete;
+    CopyOnlyPromiseRrefTask& operator=(CopyOnlyPromiseRrefTask const&) = delete;
+    CopyOnlyPromiseRrefTask& operator=(CopyOnlyPromiseRrefTask&&) = delete;
+
+    ~CopyOnlyPromiseRrefTask() {
+        if (handle) handle.destroy();
+    }
+
+    struct promise_type {
+        int storedValue{9};
+
+        promise_type() noexcept { lastConstructedPromiseAddress = this; }
+        promise_type(promise_type const& other) noexcept
+            : storedValue{other.storedValue} {
+            ++copyablePromiseCopies;
+        }
+        promise_type(promise_type&&) = delete;
+
+        promise_type&& get_return_object() noexcept { return std::move(*this); }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(int const v) noexcept { storedValue = v; }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+// 覆盖不可拷贝也不可移动的 promise_type 及其基类引用 PromiseBase&
+struct ImmovablePromiseBase {
+    int baseSlot{11};
+    ImmovablePromiseBase() noexcept = default;
+    ImmovablePromiseBase(ImmovablePromiseBase const&) = delete;
+    ImmovablePromiseBase(ImmovablePromiseBase&&) = delete;
+};
+
+struct TaskFromImmovablePromiseBase {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    Handle handle{};
+
+    explicit TaskFromImmovablePromiseBase(ImmovablePromiseBase& base) noexcept
+        : handle{Handle::from_promise(static_cast<promise_type&>(base))} {}
+
+    TaskFromImmovablePromiseBase(TaskFromImmovablePromiseBase&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    TaskFromImmovablePromiseBase(TaskFromImmovablePromiseBase const&) = delete;
+    TaskFromImmovablePromiseBase& operator=(TaskFromImmovablePromiseBase const&) = delete;
+    TaskFromImmovablePromiseBase& operator=(TaskFromImmovablePromiseBase&&) = delete;
+
+    ~TaskFromImmovablePromiseBase() {
+        if (handle) handle.destroy();
+    }
+
+    struct promise_type : ImmovablePromiseBase {
+        promise_type() noexcept { lastConstructedPromiseAddress = this; }
+        ImmovablePromiseBase& get_return_object() noexcept { return *this; }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(int const v) noexcept { baseSlot = v; }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+// 覆盖异型不可拷贝成员代理引用：在 initial_suspend 之前当场转换，自销毁帧亦不悬空
+void const* lastProxyMemberAddress = nullptr;
+
+struct EagerFromImmovableMemberProxy {
+    int snapshot{};
+    void const* seenProxy{};
+
+    struct Proxy {
+        int value{15};
+        Proxy() noexcept = default;
+        Proxy(Proxy const&) = delete;
+        Proxy(Proxy&&) = delete;
+    };
+
+    explicit EagerFromImmovableMemberProxy(Proxy& proxy) noexcept
+        : snapshot{proxy.value}, seenProxy{&proxy} {}
+
+    struct promise_type {
+        Proxy proxy{};
+        promise_type() noexcept { lastProxyMemberAddress = &proxy; }
+        Proxy& get_return_object() noexcept { return proxy; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_value(int const next) noexcept { proxy.value = next; }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+template <PromiseRefKind Kind>
+auto makesCopyablePromiseRefTask(int value)
+    CO2_BEG(CopyablePromiseRefTask<Kind>, (value)) {
+    CO2_RETURN(value + 10);
+}
+CO2_END
+
+auto makesCopyOnlyPromiseRrefTask(int value)
+    CO2_BEG(CopyOnlyPromiseRrefTask, (value)) {
+    CO2_RETURN(value + 20);
+}
+CO2_END
+
+auto makesImmovableBasePromiseTask(int value)
+    CO2_BEG(TaskFromImmovablePromiseBase, (value)) {
+    CO2_RETURN(value + 30);
+}
+CO2_END
+
+auto makesEagerFromImmovableProxy()
+    CO2_BEG(EagerFromImmovableMemberProxy, ()) {
+    CO2_RETURN(99);
+}
+CO2_END
+
+// ---- B-1（C++17+）：不可移动 Return 搭配非 promise 引用 GRO 回退快照（保持 main 兼容） ----
+#if CO2_CPLUSPLUS >= 201703L
+struct ImmovableGroSource {
+    int number{27};
+};
+
+template <PromiseRefKind Kind> struct ImmovableFromRefGro {
+    int number{};
+    int chosen{};
+
+    ImmovableFromRefGro(ImmovableGroSource&& src) noexcept
+        : number{src.number}, chosen{1} {}
+    ImmovableFromRefGro(ImmovableGroSource const& src) noexcept
+        : number{src.number}, chosen{2} {}
+    ImmovableFromRefGro(ImmovableGroSource& src) noexcept
+        : number{src.number}, chosen{3} {}
+
+    ImmovableFromRefGro(ImmovableFromRefGro const&) = delete;
+    ImmovableFromRefGro(ImmovableFromRefGro&&) = delete;
+
+    struct promise_type {
+        ImmovableGroSource src{27};
+
+        typename std::conditional<
+            Kind == PromiseRefKind::lref, ImmovableGroSource&,
+            typename std::conditional<Kind == PromiseRefKind::constRef,
+                                      ImmovableGroSource const&,
+                                      ImmovableGroSource&&>::type>::type
+        get_return_object() noexcept {
+            return select(std::integral_constant<PromiseRefKind, Kind>{});
+        }
+
+        ImmovableGroSource& select(
+            std::integral_constant<PromiseRefKind, PromiseRefKind::lref>) noexcept {
+            return src;
+        }
+        ImmovableGroSource const& select(
+            std::integral_constant<PromiseRefKind, PromiseRefKind::constRef>)
+            const noexcept {
+            return src;
+        }
+        ImmovableGroSource&& select(
+            std::integral_constant<PromiseRefKind, PromiseRefKind::rref>) noexcept {
+            return std::move(src);
+        }
+
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_value(int const mutated) noexcept { src.number = mutated; }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+template <PromiseRefKind Kind>
+auto makesImmovableFromRefGro() CO2_BEG(ImmovableFromRefGro<Kind>, ()) {
+    CO2_RETURN(99);
+}
+CO2_END
+
+int const immovableGroArray[3]{3, 6, 9};
+
+struct ImmovableFromArrayRefGro {
+    int const* ptr{};
+    explicit ImmovableFromArrayRefGro(int const* const p) noexcept : ptr{p} {}
+    ImmovableFromArrayRefGro(ImmovableFromArrayRefGro const&) = delete;
+    ImmovableFromArrayRefGro(ImmovableFromArrayRefGro&&) = delete;
+
+    struct promise_type {
+        int const (&get_return_object() noexcept)[3] { return immovableGroArray; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+auto makesImmovableFromArrayRefGro() CO2_BEG(ImmovableFromArrayRefGro, ()) {
+    CO2_RETURN();
+}
+CO2_END
+#endif
+
+// ---- B-3 / X9-1 正例与编译期特征探针：左值 awaiter（AwaiterRef noexcept）、operator_co_await noexcept、超容量槽拒绝 ----
+struct LvalueInitialSuspendTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    Handle handle{};
+
+    explicit LvalueInitialSuspendTask(promise_type& p) noexcept
+        : handle{Handle::from_promise(p)} {}
+
+    LvalueInitialSuspendTask(LvalueInitialSuspendTask&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    LvalueInitialSuspendTask(LvalueInitialSuspendTask const&) = delete;
+
+    ~LvalueInitialSuspendTask() {
+        if (handle) handle.destroy();
+    }
+
+    struct promise_type {
+        co2::suspend_always parked{};
+        int out{};
+        promise_type& get_return_object() noexcept { return *this; }
+        co2::suspend_always& initial_suspend() noexcept { return parked; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(int const v) noexcept { out = v; }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+auto makesLvalueInitialSuspendTask() CO2_BEG(LvalueInitialSuspendTask, ()) {
+    CO2_RETURN(53);
+}
+CO2_END
+
+struct OversizedInitialAwaiter {
+    unsigned char padding[CO2_AWAIT_STORAGE_SIZE + 64]{};
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept {}
+};
+
+struct OversizedInitialPromise {
+    OversizedInitialPromise& get_return_object() noexcept { return *this; }
+    OversizedInitialAwaiter initial_suspend() noexcept { return {}; }
+    co2::suspend_always final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+#if CO2_HAS_EXCEPTIONS
+    void unhandled_exception() noexcept {}
+#endif
+};
+
+static_assert(not co2::detail::IsNothrowInitialSuspend<OversizedInitialPromise>::value,
+              "oversized initial awaiter falls back to heap allocation and must not "
+              "satisfy IsNothrowInitialSuspend");
+
+// ---- B-5 豁免正例：Return 与按值返回的基类同型（PlainReturn == PlainObject）及前置声明不完整代理引用 ----
+struct SlicedBaseReturn {
+    int number{61};
+    struct promise_type;
+};
+
+struct SlicedBaseReturn::promise_type : SlicedBaseReturn {
+    SlicedBaseReturn get_return_object() noexcept { return *this; }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept { number = 0; }
+#if CO2_HAS_EXCEPTIONS
+    void unhandled_exception() noexcept {}
+#endif
+};
+
+auto makesSlicedBaseReturn() CO2_BEG(SlicedBaseReturn, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+struct ForwardDeclaredGroProxy;
+
+struct ReturnFromForwardDeclaredGro {
+    int value{};
+    explicit ReturnFromForwardDeclaredGro(ForwardDeclaredGroProxy& proxy) noexcept;
+
+    struct promise_type {
+        static ForwardDeclaredGroProxy& sharedProxy() noexcept;
+        ForwardDeclaredGroProxy& get_return_object() noexcept { return sharedProxy(); }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+auto makesFromForwardDeclaredGro() CO2_BEG(ReturnFromForwardDeclaredGro, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+struct ForwardDeclaredGroProxy {
+    int payload{74};
+};
+
+ReturnFromForwardDeclaredGro::ReturnFromForwardDeclaredGro(
+    ForwardDeclaredGroProxy& proxy) noexcept
+    : value{proxy.payload} {}
+
+ForwardDeclaredGroProxy&
+ReturnFromForwardDeclaredGro::promise_type::sharedProxy() noexcept {
+    static ForwardDeclaredGroProxy instance{};
+    return instance;
+}
+
+static_assert(
+    co2::detail::SelectRampKind<
+        CopyablePromiseRefTask<PromiseRefKind::lref>,
+        CopyablePromiseRefTask<PromiseRefKind::lref>::promise_type>::value ==
+        co2::detail::RampKind::nrvoRef,
+    "CopyablePromiseRefTask<lref> must dispatch through RampKind::nrvoRef");
+
+int clobberStackFrame(int const seed) noexcept {
+    volatile int buffer[64];
+    for (int i = 0; i < 64; ++i) buffer[i] = seed + i * 13;
+    return buffer[63];
+}
+
+void independentAuditRoundEightGuardsHold() {
+#if CO2_HAS_EXCEPTIONS
+    // A9-1：OwnedArray 正常生命期结束时按严格逆序 3, 2, 1, 0 析构（杀死正向析构变异）
+    {
+        liveOwnedArrayElems = 0;
+        nextOwnedArrayInitId = 0;
+        ownedArrayStepCounter = 0;
+        ownedArrayThrowAtStep = -1;
+        {
+            ThrowingOwnedArrayElem arr[4]{};
+            std::vector<int> normalDestroyed;
+            {
+                auto wrapped = co2::elements_of(std::move(arr));
+                ownedArrayDestroyLog = &normalDestroyed;
+                static_cast<void>(wrapped);
+            }
+            ownedArrayDestroyLog = nullptr;
+            CHECK((normalDestroyed == std::vector<int>{3, 2, 1, 0}));
+        }
+        CHECK(liveOwnedArrayElems == 0);
+    }
+
+    // A-1（1）：elements_of(右值可移动数组) 在构造第 3 个元素（下标 2）时抛异常，仅逆序析构下标 1、0
+    {
+        liveOwnedArrayElems = 0;
+        nextOwnedArrayInitId = 0;
+        {
+            ThrowingOwnedArrayElem arr[4]{};
+            CHECK(liveOwnedArrayElems == 4);
+            std::vector<int> destroyed;
+            ownedArrayDestroyLog = &destroyed;
+            ownedArrayStepCounter = 0;
+            ownedArrayThrowAtStep = 3; // 下标 0、1 成功，下标 2 抛出
+            int caught = 0;
+            try {
+                auto wrapped = co2::elements_of(std::move(arr));
+                static_cast<void>(wrapped);
+            } catch (int const code) {
+                caught = code;
+            }
+            ownedArrayDestroyLog = nullptr;
+            CHECK(caught == 701);
+            CHECK((destroyed == std::vector<int>{1, 0}));
+            CHECK(liveOwnedArrayElems == 4);
+        }
+        CHECK(liveOwnedArrayElems == 0);
+    }
+
+    // A-1（2）：elements_of(右值 CopyOnly 数组) 在复制第 2 个元素（下标 1）时抛异常，仅析构下标 0
+    {
+        liveOwnedArrayElems = 0;
+        nextOwnedArrayInitId = 5;
+        {
+            ThrowingCopyOnlyOwnedArrayElem arr[3]{};
+            CHECK(liveOwnedArrayElems == 3);
+            std::vector<int> destroyed;
+            ownedArrayDestroyLog = &destroyed;
+            ownedArrayStepCounter = 0;
+            ownedArrayThrowAtStep = 2; // 下标 0 成功，下标 1 抛出
+            int caught = 0;
+            try {
+                auto wrapped = co2::elements_of(std::move(arr));
+                static_cast<void>(wrapped);
+            } catch (int const code) {
+                caught = code;
+            }
+            ownedArrayDestroyLog = nullptr;
+            CHECK(caught == 702);
+            CHECK((destroyed == std::vector<int>{5}));
+            CHECK(liveOwnedArrayElems == 3);
+        }
+        CHECK(liveOwnedArrayElems == 0);
+    }
+
+    // A-1（3）：Generator 内 CO2_YIELD(elements_of(右值数组)) 在初始构造及二次搬入协程帧抛出时均无二次析构
+    {
+        liveOwnedArrayElems = 0;
+        nextOwnedArrayInitId = 10;
+        ownedArrayStepCounter = 0;
+        ownedArrayThrowAtStep = 2; // makeOwnedArray 构造下标 1 时抛出
+        int caughtFirst = 0;
+        try {
+            auto gen = yieldsThrowingRvalueArray();
+            for (auto const& elem : gen) static_cast<void>(elem.id);
+        } catch (int const code) {
+            caughtFirst = code;
+        }
+        CHECK(caughtFirst == 701 and liveOwnedArrayElems == 0);
+
+        nextOwnedArrayInitId = 20;
+        ownedArrayStepCounter = 0;
+        ownedArrayThrowAtStep = 5; // makeOwnedArray 的 3 次成功，二次移动的第 2 个元素抛出
+        int caughtSecond = 0;
+        try {
+            auto gen = yieldsThrowingRvalueArray();
+            for (auto const& elem : gen) static_cast<void>(elem.id);
+        } catch (int const code) {
+            caughtSecond = code;
+        }
+        CHECK(caughtSecond == 701 and liveOwnedArrayElems == 0);
+    }
+#endif
+
+    // A-2 & B-2：promise_type& / const& / && 及 CopyOnly promise_type&& 均零拷贝直指堆帧，且走 NRVO
+    {
+        copyablePromiseCopies = 0;
+        copyablePromiseMoves = 0;
+        copyablePromiseReturnMoves = 0;
+
+        auto lrefTask = makesCopyablePromiseRefTask<PromiseRefKind::lref>(32);
+        void const* const lrefHeapPromise = lastConstructedPromiseAddress;
+        CHECK(clobberStackFrame(1) != 0);
+        CHECK(copyablePromiseCopies == 0 and copyablePromiseMoves == 0);
+#if defined(CO2_TEST_NO_ELIDE_CONSTRUCTORS)
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(copyablePromiseReturnMoves == 1);
+#else
+        // C++14 -fno-elide-constructors：runRampByKind -> runRamp ->
+        // startCoroutineWith -> startCoroutine -> 协程函数 5 层 return + auto lrefTask 初始化 1 次 = 6。
+        CHECK(copyablePromiseReturnMoves == 6);
+#endif
+#else
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(copyablePromiseReturnMoves <= 1);
+#else
+        CHECK(copyablePromiseReturnMoves <= 6);
+#endif
+#endif
+        CHECK(&lrefTask.handle.promise() == lrefHeapPromise);
+        lrefTask.handle.resume();
+        CHECK(lrefTask.handle.done() and lrefTask.handle.promise().storedValue == 42);
+
+        auto crefTask = makesCopyablePromiseRefTask<PromiseRefKind::constRef>(42);
+        void const* const crefHeapPromise = lastConstructedPromiseAddress;
+        CHECK(clobberStackFrame(2) != 0);
+        CHECK(copyablePromiseCopies == 0 and copyablePromiseMoves == 0);
+        CHECK(&crefTask.handle.promise() == crefHeapPromise);
+        crefTask.handle.resume();
+        CHECK(crefTask.handle.done() and crefTask.handle.promise().storedValue == 52);
+
+        auto rrefTask = makesCopyablePromiseRefTask<PromiseRefKind::rref>(52);
+        void const* const rrefHeapPromise = lastConstructedPromiseAddress;
+        CHECK(clobberStackFrame(3) != 0);
+        CHECK(copyablePromiseCopies == 0 and copyablePromiseMoves == 0);
+        CHECK(&rrefTask.handle.promise() == rrefHeapPromise);
+        rrefTask.handle.resume();
+        CHECK(rrefTask.handle.done() and rrefTask.handle.promise().storedValue == 62);
+
+        auto copyOnlyRrefTask = makesCopyOnlyPromiseRrefTask(62);
+        void const* const copyOnlyHeapPromise = lastConstructedPromiseAddress;
+        CHECK(clobberStackFrame(4) != 0);
+        CHECK(copyablePromiseCopies == 0 and copyablePromiseMoves == 0);
+        CHECK(&copyOnlyRrefTask.handle.promise() == copyOnlyHeapPromise);
+        copyOnlyRrefTask.handle.resume();
+        CHECK(copyOnlyRrefTask.handle.done() and
+              copyOnlyRrefTask.handle.promise().storedValue == 82);
+
+        auto baseRefTask = makesImmovableBasePromiseTask(12);
+        void const* const baseHeapPromise = lastConstructedPromiseAddress;
+        CHECK(clobberStackFrame(5) != 0);
+        CHECK(&baseRefTask.handle.promise() == baseHeapPromise);
+        baseRefTask.handle.resume();
+        CHECK(baseRefTask.handle.done() and baseRefTask.handle.promise().baseSlot == 42);
+
+        auto const eagerProxy = makesEagerFromImmovableProxy();
+        CHECK(eagerProxy.snapshot == 15);
+        CHECK(eagerProxy.seenProxy == lastProxyMemberAddress);
+    }
+
+#if CO2_CPLUSPLUS >= 201703L
+    // B-1：不可移动 Return 搭配非 promise 引用 GRO 回退快照（保持 main 兼容，自销毁帧亦不悬空）
+    {
+        auto const immLref = makesImmovableFromRefGro<PromiseRefKind::lref>();
+        CHECK(immLref.number == 27 and immLref.chosen == 1);
+
+        auto const immCref = makesImmovableFromRefGro<PromiseRefKind::constRef>();
+        CHECK(immCref.number == 27 and immCref.chosen == 2);
+
+        auto const immRref = makesImmovableFromRefGro<PromiseRefKind::rref>();
+        CHECK(immRref.number == 27 and immRref.chosen == 1);
+
+        auto const immArr = makesImmovableFromArrayRefGro();
+        CHECK(immArr.ptr == immovableGroArray);
+    }
+#endif
+
+    // B-3 正例（左值 awaiter AwaiterRef noexcept）、B-5 豁免正例与前置声明代理引用
+    {
+        auto lvalInitTask = makesLvalueInitialSuspendTask();
+        lvalInitTask.handle.resume();
+        CHECK(lvalInitTask.handle.done() and lvalInitTask.handle.promise().out == 53);
+
+        CHECK(makesSlicedBaseReturn().number == 61);
+        CHECK(makesFromForwardDeclaredGro().value == 74);
+    }
+}
+
+} // namespace audit_round8
+
+// ===========================================================================
+// 第九轮（针对第八轮多智能体复审 P1·1、P1·2、P2·3、P2·4、P2·5 及 syncWait 显式移动边界）
+// ===========================================================================
+namespace audit_round9 {
+
+#if CO2_HAS_EXCEPTIONS
+// ---- P1·1a：成员 Proxy& + 拥有型 Return + 初始挂起（await_ready / await_suspend）抛异常 ----
+int proxyOwnerDestroys = 0;
+int proxyPromiseDestroys = 0;
+
+template <bool ThrowInSuspend> struct ProxyOwnerThrowingInitialTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    struct Proxy {
+        Handle handle{};
+    };
+
+    Handle handle{};
+
+    explicit ProxyOwnerThrowingInitialTask(Proxy& p) noexcept : handle{p.handle} {}
+
+    ProxyOwnerThrowingInitialTask(ProxyOwnerThrowingInitialTask&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    ProxyOwnerThrowingInitialTask(ProxyOwnerThrowingInitialTask const&) = delete;
+
+    ~ProxyOwnerThrowingInitialTask() {
+        if (handle) {
+            ++proxyOwnerDestroys;
+            handle.destroy();
+        }
+    }
+
+    struct ThrowingInitial {
+        bool await_ready() const {
+            if (not ThrowInSuspend) throw 801;
+            return false;
+        }
+        void await_suspend(Handle) const {
+            if (ThrowInSuspend) throw 802;
+        }
+        void await_resume() const noexcept {}
+    };
+
+    struct promise_type {
+        Proxy proxy{};
+        promise_type() noexcept { proxy.handle = Handle::from_promise(*this); }
+        ~promise_type() { ++proxyPromiseDestroys; }
+
+        Proxy& get_return_object() noexcept { return proxy; }
+        ThrowingInitial initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+template <bool ThrowInSuspend>
+auto makesProxyOwnerThrowingInitial()
+    CO2_BEG(ProxyOwnerThrowingInitialTask<ThrowInSuspend>, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- get_return_object() 默认实参临时对象析构抛异常隔离（在返回对象开始构造前完成退栈） ----
+bool groDefaultArgShouldThrow = false;
+int groIsolatedOwnerDestroys = 0;
+int groIsolatedPromiseDestroys = 0;
+
+struct GroDefaultArgTemp {
+    ~GroDefaultArgTemp() noexcept(false) {
+        if (groDefaultArgShouldThrow) throw 803;
+    }
+};
+
+struct IsolatedGroDefaultArgTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    Handle handle{};
+
+    explicit IsolatedGroDefaultArgTask(promise_type& p) noexcept
+        : handle{Handle::from_promise(p)} {}
+
+    IsolatedGroDefaultArgTask(IsolatedGroDefaultArgTask&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    IsolatedGroDefaultArgTask(IsolatedGroDefaultArgTask const&) = delete;
+
+    ~IsolatedGroDefaultArgTask() {
+        if (handle) {
+            ++groIsolatedOwnerDestroys;
+            handle.destroy();
+        }
+    }
+
+    struct promise_type {
+        ~promise_type() { ++groIsolatedPromiseDestroys; }
+        promise_type& get_return_object(GroDefaultArgTemp const& = {}) noexcept {
+            return *this;
+        }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesIsolatedGroDefaultArgTask() CO2_BEG(IsolatedGroDefaultArgTask, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- P2·3：C++14 awaiter 转发复制初始化异常交付（不触发 std::terminate） ----
+struct CopyThrowSeed {};
+
+struct ExplicitMoveThrowingCopyAwaiter {
+    ExplicitMoveThrowingCopyAwaiter(CopyThrowSeed) noexcept {}
+    explicit ExplicitMoveThrowingCopyAwaiter(
+        ExplicitMoveThrowingCopyAwaiter&&) noexcept {}
+    ExplicitMoveThrowingCopyAwaiter(ExplicitMoveThrowingCopyAwaiter const&) {
+        throw 72;
+    }
+
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return 72; }
+};
+
+struct ExplicitMoveThrowingCopyOp {
+    ExplicitMoveThrowingCopyAwaiter operator_co_await() && noexcept {
+        return CopyThrowSeed{};
+    }
+};
+
+auto awaitsExplicitMoveThrowingCopyOp() CO2_BEG(co2::Task<int>, (), int out{};) {
+    CO2_AWAIT_SET(out, ExplicitMoveThrowingCopyOp{});
+    CO2_RETURN(out);
+}
+CO2_END
+
+// ---- P2·4a：带排除自身泛型转换构造（无约束与带 is_convertible 约束）的显式移动返回类型 ----
+int genericRampTemplateCalls = 0;
+int genericExplicitMoveCalls = 0;
+int constrainedExplicitMoveCalls = 0;
+
+struct GenericConvertibleExplicitMoveReturn {
+    int how{};
+
+    explicit GenericConvertibleExplicitMoveReturn(int const v) noexcept : how{v} {}
+    explicit GenericConvertibleExplicitMoveReturn(
+        GenericConvertibleExplicitMoveReturn&&) noexcept
+        : how{11} {
+        ++genericExplicitMoveCalls;
+    }
+    GenericConvertibleExplicitMoveReturn(GenericConvertibleExplicitMoveReturn const&)
+        : how{22} {
+#if CO2_CPLUSPLUS >= 201703L
+        throw 22;
+#endif
+    }
+
+    template <class U,
+              typename std::enable_if<
+                  not std::is_same<typename std::decay<U>::type,
+                                   GenericConvertibleExplicitMoveReturn>::value,
+                  int>::type = 0>
+    GenericConvertibleExplicitMoveReturn(U&&) : how{99} {
+        ++genericRampTemplateCalls;
+    }
+
+    struct promise_type {
+        GenericConvertibleExplicitMoveReturn get_return_object() noexcept {
+            return GenericConvertibleExplicitMoveReturn{0};
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesGenericConvertibleRampReturn()
+    CO2_BEG(GenericConvertibleExplicitMoveReturn, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+struct ConstrainedGenericExplicitMoveReturn {
+    int how{};
+
+    explicit ConstrainedGenericExplicitMoveReturn(int const v) noexcept : how{v} {}
+    explicit ConstrainedGenericExplicitMoveReturn(
+        ConstrainedGenericExplicitMoveReturn&&) noexcept
+        : how{11} {
+        ++constrainedExplicitMoveCalls;
+    }
+    ConstrainedGenericExplicitMoveReturn(
+        ConstrainedGenericExplicitMoveReturn const&) noexcept
+        : how{22} {}
+
+    template <
+        class U,
+        typename std::enable_if<
+            not std::is_same<typename std::decay<U>::type,
+                             ConstrainedGenericExplicitMoveReturn>::value &&
+                std::is_convertible<U&&,
+                                    ConstrainedGenericExplicitMoveReturn const&>::value,
+            int>::type = 0>
+    ConstrainedGenericExplicitMoveReturn(U&&) noexcept : how{99} {
+        ++genericRampTemplateCalls;
+    }
+
+    struct promise_type {
+        ConstrainedGenericExplicitMoveReturn get_return_object() noexcept {
+            return ConstrainedGenericExplicitMoveReturn{0};
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesConstrainedGenericRampReturn()
+    CO2_BEG(ConstrainedGenericExplicitMoveReturn, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- P2·5（C++17+）：挂起后手动管理句柄包装器移动构造可抛，回退快照原位构造零移动零丢帧 ----
+#if CO2_CPLUSPLUS >= 201703L
+int liveManualProxyFrames = 0;
+int manualWrapperMoveCalls = 0;
+
+template <bool ExplicitMove> struct ManualHandleFromProxy {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    struct Proxy {
+        Handle handle{};
+    };
+
+    Handle handle{};
+
+    explicit ManualHandleFromProxy(Proxy& p) noexcept : handle{p.handle} {}
+
+    template <bool E = ExplicitMove, typename std::enable_if<not E, int>::type = 0>
+    ManualHandleFromProxy(ManualHandleFromProxy&&) {
+        ++manualWrapperMoveCalls;
+        throw 29;
+    }
+
+    template <bool E = ExplicitMove, typename std::enable_if<E, int>::type = 0>
+    explicit ManualHandleFromProxy(ManualHandleFromProxy&&) {
+        ++manualWrapperMoveCalls;
+        throw 29;
+    }
+
+    ManualHandleFromProxy(ManualHandleFromProxy const&) = delete;
+    ~ManualHandleFromProxy() = default;
+
+    struct promise_type {
+        Proxy proxy{};
+        int out{};
+
+        promise_type() noexcept {
+            ++liveManualProxyFrames;
+            proxy.handle = Handle::from_promise(*this);
+        }
+        ~promise_type() { --liveManualProxyFrames; }
+
+        Proxy& get_return_object() noexcept { return proxy; }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(int const v) noexcept { out = v; }
+        void unhandled_exception() noexcept {}
+    };
+};
+
+template <bool ExplicitMove>
+auto makesManualHandleFromProxy()
+    CO2_BEG(ManualHandleFromProxy<ExplicitMove>, ()) {
+    CO2_RETURN(67);
+}
+CO2_END
+#endif
+#endif
+
+// ---- P1·2 正例：按值初始 awaiter 提供可抛 Handle&& 与 noexcept Handle const& ----
+int overloadedSuspendChosen = 0;
+
+struct OverloadedConstRefSafeTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    Handle handle{};
+
+    explicit OverloadedConstRefSafeTask(promise_type& p) noexcept
+        : handle{Handle::from_promise(p)} {}
+
+    OverloadedConstRefSafeTask(OverloadedConstRefSafeTask&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    OverloadedConstRefSafeTask(OverloadedConstRefSafeTask const&) = delete;
+
+    ~OverloadedConstRefSafeTask() {
+        if (handle) handle.destroy();
+    }
+
+    struct InitialAwaiter {
+        bool await_ready() const noexcept { return false; }
+        void await_suspend(Handle&&) const { overloadedSuspendChosen = 1; }
+        void await_suspend(Handle const&) const noexcept {
+            overloadedSuspendChosen = 2;
+        }
+        void await_resume() const noexcept {}
+    };
+
+    struct promise_type {
+        int out{};
+        promise_type& get_return_object() noexcept { return *this; }
+        InitialAwaiter initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(int const v) noexcept { out = v; }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+auto makesOverloadedConstRefSafeTask() CO2_BEG(OverloadedConstRefSafeTask, ()) {
+    CO2_RETURN(88);
+}
+CO2_END
+
+// ---- P2·4b：带显式移动构造与隐式复制构造的 union 返回类型 ----
+union UnionExplicitMoveReturn {
+    int how;
+
+    explicit UnionExplicitMoveReturn(int const v) noexcept : how{v} {}
+    explicit UnionExplicitMoveReturn(UnionExplicitMoveReturn&&) noexcept : how{11} {}
+    UnionExplicitMoveReturn(UnionExplicitMoveReturn const&) noexcept : how{22} {}
+
+    struct promise_type {
+        UnionExplicitMoveReturn get_return_object() noexcept {
+            return UnionExplicitMoveReturn{0};
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_never final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+};
+
+auto makesUnionExplicitMoveReturn() CO2_BEG(UnionExplicitMoveReturn, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- 单列项 2：syncWait 支持仅提供 explicit 移动构造及不可移动的右值 awaitable ----
+template <class Result> struct ExplicitMoveOnlyAwaitable {
+    int payload;
+    int moves{};
+    bool movedFrom{false};
+
+    explicit ExplicitMoveOnlyAwaitable(int const p) noexcept : payload{p} {}
+    explicit ExplicitMoveOnlyAwaitable(ExplicitMoveOnlyAwaitable&& other) noexcept
+        : payload{other.payload}, moves{other.moves + 1}, movedFrom{false} {
+        other.movedFrom = true;
+    }
+    ExplicitMoveOnlyAwaitable(ExplicitMoveOnlyAwaitable const&) = delete;
+
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    Result await_resume() const noexcept;
+};
+
+template <> inline int ExplicitMoveOnlyAwaitable<int>::await_resume() const noexcept {
+    return payload;
+}
+
+template <> inline void ExplicitMoveOnlyAwaitable<void>::await_resume() const noexcept {}
+
+#if CO2_CPLUSPLUS >= 201703L
+template <>
+inline audit_round6::ImmovableSyncResult
+ExplicitMoveOnlyAwaitable<audit_round6::ImmovableSyncResult>::await_resume()
+    const noexcept {
+    return audit_round6::ImmovableSyncResult{payload, true, false, 0};
+}
+
+struct ImmovableIntRvalueAwaitable {
+    int payload;
+    explicit ImmovableIntRvalueAwaitable(int const p) noexcept : payload{p} {}
+    ImmovableIntRvalueAwaitable(ImmovableIntRvalueAwaitable const&) = delete;
+    ImmovableIntRvalueAwaitable(ImmovableIntRvalueAwaitable&&) = delete;
+
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return payload; }
+};
+
+struct ImmovableVoidRvalueAwaitable {
+    int* touched{};
+    explicit ImmovableVoidRvalueAwaitable(int* const ptr) noexcept : touched{ptr} {}
+    ImmovableVoidRvalueAwaitable(ImmovableVoidRvalueAwaitable const&) = delete;
+    ImmovableVoidRvalueAwaitable(ImmovableVoidRvalueAwaitable&&) = delete;
+
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept { ++*touched; }
+};
+#endif
+
+void independentAuditRoundNineGuardsHold() {
+#if CO2_HAS_EXCEPTIONS
+    // P1·1a：成员 Proxy& 在 await_ready 与 await_suspend 抛出时均只由守卫销毁帧 1 次
+    {
+        proxyOwnerDestroys = 0;
+        proxyPromiseDestroys = 0;
+        int caughtReady = 0;
+        try {
+            static_cast<void>(makesProxyOwnerThrowingInitial<false>());
+        } catch (int const code) {
+            caughtReady = code;
+        }
+        CHECK(caughtReady == 801);
+        CHECK(proxyOwnerDestroys == 0 and proxyPromiseDestroys == 1);
+
+        proxyOwnerDestroys = 0;
+        proxyPromiseDestroys = 0;
+        int caughtSuspend = 0;
+        try {
+            static_cast<void>(makesProxyOwnerThrowingInitial<true>());
+        } catch (int const code) {
+            caughtSuspend = code;
+        }
+        CHECK(caughtSuspend == 802);
+        CHECK(proxyOwnerDestroys == 0 and proxyPromiseDestroys == 1);
+    }
+
+    // 引用 get_return_object 默认实参临时对象析构抛异常隔离
+    {
+        groIsolatedOwnerDestroys = 0;
+        groIsolatedPromiseDestroys = 0;
+        groDefaultArgShouldThrow = true;
+        int caughtGro = 0;
+        try {
+            static_cast<void>(makesIsolatedGroDefaultArgTask());
+        } catch (int const code) {
+            caughtGro = code;
+        }
+        groDefaultArgShouldThrow = false;
+        CHECK(caughtGro == 803);
+        CHECK(groIsolatedOwnerDestroys == 0 and groIsolatedPromiseDestroys == 1);
+    }
+
+    // P2·3：C++14 -fno-elide-constructors 下复制异常正常经 asResult 与 Task 交付，不终止进程
+    {
+        auto const directOutcome =
+            co2::syncWait(co2::asResult(ExplicitMoveThrowingCopyOp{}));
+        CHECK(directOutcome.has_value());
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(directOutcome->hasValue() and directOutcome->value() == 72);
+#elif defined(CO2_TEST_NO_ELIDE_CONSTRUCTORS)
+        CHECK(directOutcome->hasError());
+#else
+        CHECK((directOutcome->hasValue() and directOutcome->value() == 72) or
+              directOutcome->hasError());
+#endif
+
+        auto const taskOutcome =
+            co2::syncWait(co2::asResult(awaitsExplicitMoveThrowingCopyOp()));
+        CHECK(taskOutcome.has_value());
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(taskOutcome->hasValue() and taskOutcome->value() == 72);
+#elif defined(CO2_TEST_NO_ELIDE_CONSTRUCTORS)
+        CHECK(taskOutcome->hasError());
+#else
+        CHECK((taskOutcome->hasValue() and taskOutcome->value() == 72) or
+              taskOutcome->hasError());
+#endif
+    }
+
+    // P2·4a：带泛型转换构造的显式移动返回类型在开启/关闭 NRVO 下均不退化为可抛复制
+    {
+        genericRampTemplateCalls = 0;
+        genericExplicitMoveCalls = 0;
+        auto const genRes = makesGenericConvertibleRampReturn();
+        CHECK(genericRampTemplateCalls == 0 and genericExplicitMoveCalls >= 1);
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(genRes.how == 11);
+#else
+        CHECK(genRes.how == 11 or genRes.how == 22);
+#endif
+
+        constrainedExplicitMoveCalls = 0;
+        auto const constrainedRes = makesConstrainedGenericRampReturn();
+        CHECK(genericRampTemplateCalls == 0 and constrainedExplicitMoveCalls >= 1);
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(constrainedRes.how == 11);
+#else
+        CHECK(constrainedRes.how == 11 or constrainedRes.how == 22);
+#endif
+    }
+
+#if CO2_CPLUSPLUS >= 201703L
+    // P2·5：手动管理句柄包装器移动构造可抛（含隐式与 explicit），回退快照原位构造 0 移动 0 丢帧
+    {
+        liveManualProxyFrames = 0;
+        manualWrapperMoveCalls = 0;
+        auto manualImplicit = makesManualHandleFromProxy<false>();
+        CHECK(manualWrapperMoveCalls == 0 and liveManualProxyFrames == 1);
+        manualImplicit.handle.resume();
+        CHECK(manualImplicit.handle.done() and
+              manualImplicit.handle.promise().out == 67);
+        manualImplicit.handle.destroy();
+        CHECK(liveManualProxyFrames == 0);
+
+        auto manualExplicit = makesManualHandleFromProxy<true>();
+        CHECK(manualWrapperMoveCalls == 0 and liveManualProxyFrames == 1);
+        manualExplicit.handle.resume();
+        CHECK(manualExplicit.handle.done() and
+              manualExplicit.handle.promise().out == 67);
+        manualExplicit.handle.destroy();
+        CHECK(liveManualProxyFrames == 0);
+    }
+#endif
+#endif
+
+    // P1·2 正例：选中 noexcept 的 Handle const& 重载
+    {
+        overloadedSuspendChosen = 0;
+        auto safeTask = makesOverloadedConstRefSafeTask();
+        CHECK(overloadedSuspendChosen == 2);
+        safeTask.handle.resume();
+        CHECK(safeTask.handle.done() and safeTask.handle.promise().out == 88);
+    }
+
+    // P2·4b：union 显式移动构造优先于隐式复制
+    {
+        auto const unionRes = makesUnionExplicitMoveReturn();
+#if CO2_CPLUSPLUS >= 201703L
+        CHECK(unionRes.how == 11);
+#else
+        CHECK(unionRes.how == 11 or unionRes.how == 22);
+#endif
+    }
+
+    // 单列项 2：syncWait 支持仅显式移动构造与不可移动右值 awaitable
+    {
+        ExplicitMoveOnlyAwaitable<int> expInt{41};
+        auto const gotExpInt = co2::syncWait(std::move(expInt));
+        CHECK(gotExpInt.has_value() and *gotExpInt == 41 and expInt.movedFrom);
+
+        ExplicitMoveOnlyAwaitable<void> expVoid{0};
+        auto const gotExpVoid = co2::syncWait(std::move(expVoid));
+        CHECK(gotExpVoid.has_value() and expVoid.movedFrom);
+
+#if CO2_CPLUSPLUS >= 201703L
+        ExplicitMoveOnlyAwaitable<audit_round6::ImmovableSyncResult> expImm{43};
+        auto const gotExpImm = co2::syncWait(std::move(expImm));
+        CHECK(gotExpImm.has_value() and gotExpImm->value == 43 and expImm.movedFrom and
+              gotExpImm->value == 43);
+
+        auto const gotImmInt = co2::syncWait(ImmovableIntRvalueAwaitable{49});
+        CHECK(gotImmInt.has_value() and *gotImmInt == 49);
+
+        int voidTouched = 0;
+        auto const gotImmVoid =
+            co2::syncWait(ImmovableVoidRvalueAwaitable{&voidTouched});
+        CHECK(gotImmVoid.has_value() and voidTouched == 1);
+#endif
+    }
+}
+
+} // namespace audit_round9
+
+namespace audit_round10 {
+
+// ---- P1-2 (b)：Proxy& 快照转换支持仅提供右值转换构造 Return(Proxy&&) 的返回类型 ----
+struct RvalueOnlyFromProxyTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    struct Proxy {
+        Handle handle{};
+    };
+
+    Handle handle{};
+
+    RvalueOnlyFromProxyTask(Proxy&) = delete;
+    explicit RvalueOnlyFromProxyTask(Proxy&& p) noexcept : handle{p.handle} {}
+
+    RvalueOnlyFromProxyTask(RvalueOnlyFromProxyTask&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    RvalueOnlyFromProxyTask(RvalueOnlyFromProxyTask const&) = delete;
+
+    ~RvalueOnlyFromProxyTask() {
+        if (handle) handle.destroy();
+    }
+
+    struct promise_type {
+        Proxy proxy{};
+        int out{};
+
+        promise_type() noexcept { proxy.handle = Handle::from_promise(*this); }
+
+        Proxy& get_return_object() noexcept { return proxy; }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesRvalueOnlyFromProxyTask() CO2_BEG(RvalueOnlyFromProxyTask, ()) {
+    _co2_context.promise().out = 91;
+    CO2_RETURN();
+}
+CO2_END
+
+#if CO2_HAS_EXCEPTIONS
+// ---- P1-2 (a)：双重载 Task(Proxy&) 可抛 + Task(Proxy&&) noexcept 恢复选中右值转换 ----
+int liveDualConvProxyFrames = 0;
+
+struct DualConvProxyTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    struct Proxy {
+        Handle handle{};
+    };
+
+    Handle handle{};
+
+    DualConvProxyTask(Proxy&) { throw 901; }
+    DualConvProxyTask(Proxy&& p) noexcept : handle{p.handle} {}
+
+    DualConvProxyTask(DualConvProxyTask&& other) noexcept : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    DualConvProxyTask(DualConvProxyTask const&) = delete;
+
+    ~DualConvProxyTask() {
+        if (handle) handle.destroy();
+    }
+
+    struct promise_type {
+        Proxy proxy{};
+        int out{};
+
+        promise_type() noexcept {
+            ++liveDualConvProxyFrames;
+            proxy.handle = Handle::from_promise(*this);
+        }
+        ~promise_type() { --liveDualConvProxyFrames; }
+
+        Proxy& get_return_object() noexcept { return proxy; }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesDualConvProxyTask() CO2_BEG(DualConvProxyTask, ()) {
+    _co2_context.promise().out = 92;
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- P1-2 (c) & (d)：纯 co2::suspend_always 挂起后转换抛异常的 5 种状态协调 + 跨线程交接 ----
+int liveParkedProxyFrames = 0;
+int parkedProxyAction = 0;
+co2::coroutine_handle<> externalInteriorHandle{};
+
+struct ParkedInteriorAwaiter {
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(co2::coroutine_handle<> const h) const noexcept {
+        externalInteriorHandle = h;
+    }
+    void await_resume() const noexcept {}
+};
+
+template <bool SelfDestroyAtFinal> struct ParkedProxyThrowTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    struct Proxy {
+        Handle handle{};
+    };
+
+    Handle handle{};
+
+    explicit ParkedProxyThrowTask(Proxy& p) {
+        if (parkedProxyAction == 1) {
+            throw 911;
+        }
+        if (parkedProxyAction == 2) {
+            p.handle.resume(); // 自销毁或停在 final_suspend / 体内中途挂起点后再抛
+            throw 912;
+        }
+        if (parkedProxyAction == 3) {
+            p.handle.destroy();
+            throw 913;
+        }
+        if (parkedProxyAction == 4) {
+            auto h = p.handle;
+            std::thread worker([h]() {
+                h.resume();
+                h.destroy();
+            });
+            worker.join();
+            return;
+        }
+        handle = p.handle;
+    }
+
+    ParkedProxyThrowTask(ParkedProxyThrowTask&& other) noexcept : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    ParkedProxyThrowTask(ParkedProxyThrowTask const&) = delete;
+
+    ~ParkedProxyThrowTask() {
+        if (handle) handle.destroy();
+    }
+
+    struct promise_type {
+        Proxy proxy{};
+
+        promise_type() noexcept {
+            ++liveParkedProxyFrames;
+            proxy.handle = Handle::from_promise(*this);
+        }
+        ~promise_type() { --liveParkedProxyFrames; }
+
+        Proxy& get_return_object() noexcept { return proxy; }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        typename std::conditional<SelfDestroyAtFinal, co2::suspend_never,
+                                  co2::suspend_always>::type
+        final_suspend() noexcept {
+            return {};
+        }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+template <bool SelfDestroyAtFinal>
+auto makesParkedProxyThrowTask(bool const parkInsideBody)
+    CO2_BEG(ParkedProxyThrowTask<SelfDestroyAtFinal>, (parkInsideBody)) {
+    if (parkInsideBody) {
+        CO2_AWAIT(ParkedInteriorAwaiter{});
+    }
+    CO2_RETURN();
+}
+CO2_END
+
+// ---- 既有 P1-3：按值返回拥有帧的同型 RAII Task 在 initial_suspend 各阶段抛异常仅单次销毁 ----
+int liveOwningByValueInitFrames = 0;
+int owningByValueInitDestroys = 0;
+
+struct OwningByValueThrowingInitTask {
+    struct promise_type;
+    using Handle = co2::coroutine_handle<promise_type>;
+
+    Handle handle{};
+
+    explicit OwningByValueThrowingInitTask(Handle const h) noexcept : handle{h} {}
+    OwningByValueThrowingInitTask(OwningByValueThrowingInitTask&& other) noexcept
+        : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    OwningByValueThrowingInitTask(OwningByValueThrowingInitTask const&) = delete;
+
+    ~OwningByValueThrowingInitTask() {
+        if (handle) {
+            ++owningByValueInitDestroys;
+            handle.destroy();
+        }
+    }
+
+    struct ThrowingInitial {
+        int mode{};
+        bool await_ready() const {
+            if (mode == 2) throw 922;
+            return false;
+        }
+        void await_suspend(Handle) const {
+            if (mode == 3) throw 923;
+        }
+        void await_resume() const noexcept {}
+    };
+
+    struct promise_type {
+        int mode{};
+        int out{};
+
+        explicit promise_type(int const m) noexcept : mode{m} {
+            ++liveOwningByValueInitFrames;
+        }
+        ~promise_type() { --liveOwningByValueInitFrames; }
+
+        OwningByValueThrowingInitTask get_return_object() noexcept {
+            return OwningByValueThrowingInitTask{Handle::from_promise(*this)};
+        }
+        ThrowingInitial initial_suspend() {
+            if (mode == 1) throw 921;
+            return ThrowingInitial{mode};
+        }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+auto makesOwningByValueThrowingInitTask(int mode)
+    CO2_BEG(OwningByValueThrowingInitTask, (mode)) {
+    _co2_context.promise().out = 95;
+    CO2_RETURN();
+}
+CO2_END
+#endif
+
+void independentAuditRoundTenGuardsHold() {
+    {
+        auto rvTask = makesRvalueOnlyFromProxyTask();
+        rvTask.handle.resume();
+        CHECK(rvTask.handle.done() and rvTask.handle.promise().out == 91);
+    }
+
+#if CO2_HAS_EXCEPTIONS
+    // P1-2 (a)：双重载优先选 Proxy&& noexcept
+    {
+        liveDualConvProxyFrames = 0;
+        {
+            auto dualTask = makesDualConvProxyTask();
+            CHECK(liveDualConvProxyFrames == 1);
+            dualTask.handle.resume();
+            CHECK(dualTask.handle.done() and dualTask.handle.promise().out == 92);
+        }
+        CHECK(liveDualConvProxyFrames == 0);
+    }
+
+    // P1-2 (c) & (d)：纯 co2::suspend_always 挂起后转换抛异常的 5 种状态与线程交接
+    {
+        liveParkedProxyFrames = 0;
+        parkedProxyAction = 1; // 直接抛异常：回滚挂起帧
+        int caught1 = 0;
+        try {
+            static_cast<void>(makesParkedProxyThrowTask<false>(false));
+        } catch (int const code) {
+            caught1 = code;
+        }
+        CHECK(caught1 == 911 and liveParkedProxyFrames == 0);
+
+        parkedProxyAction = 2; // 预恢复并经 final_suspend = suspend_never 自销毁后再抛
+        int caught2 = 0;
+        try {
+            static_cast<void>(makesParkedProxyThrowTask<true>(false));
+        } catch (int const code) {
+            caught2 = code;
+        }
+        CHECK(caught2 == 912 and liveParkedProxyFrames == 0);
+
+        parkedProxyAction = 2; // 预恢复停在 final_suspend = suspend_always (done) 后再抛
+        int caughtDone = 0;
+        try {
+            static_cast<void>(makesParkedProxyThrowTask<false>(false));
+        } catch (int const code) {
+            caughtDone = code;
+        }
+        CHECK(caughtDone == 912 and liveParkedProxyFrames == 0);
+
+        parkedProxyAction = 3; // 转换内手动 destroy() 后再抛
+        int caught3 = 0;
+        try {
+            static_cast<void>(makesParkedProxyThrowTask<false>(false));
+        } catch (int const code) {
+            caught3 = code;
+        }
+        CHECK(caught3 == 913 and liveParkedProxyFrames == 0);
+
+        parkedProxyAction = 2; // 预恢复挂起在体内中途异步点后再抛：不得误销毁外部持有的帧
+        externalInteriorHandle = nullptr;
+        int caughtInterior = 0;
+        try {
+            static_cast<void>(makesParkedProxyThrowTask<false>(true));
+        } catch (int const code) {
+            caughtInterior = code;
+        }
+        CHECK(caughtInterior == 912 and liveParkedProxyFrames == 1 and
+              static_cast<bool>(externalInteriorHandle));
+        externalInteriorHandle.destroy();
+        externalInteriorHandle = nullptr;
+        CHECK(liveParkedProxyFrames == 0);
+
+        parkedProxyAction = 4; // 转换内正常跨线程交接并销毁，不抛异常：TSan 零竞争
+        {
+            auto handedOff = makesParkedProxyThrowTask<false>(false);
+            CHECK(not static_cast<bool>(handedOff.handle));
+        }
+        CHECK(liveParkedProxyFrames == 0);
+        parkedProxyAction = 0;
+    }
+
+    // 既有 P1-3：按值返回拥有帧 RAII Task 在 initial_suspend 各阶段抛异常仅单次销毁
+    {
+        for (int mode = 1; mode <= 3; ++mode) {
+            liveOwningByValueInitFrames = 0;
+            owningByValueInitDestroys = 0;
+            int caught = 0;
+            try {
+                static_cast<void>(makesOwningByValueThrowingInitTask(mode));
+            } catch (int const code) {
+                caught = code;
+            }
+            CHECK(caught == 920 + mode);
+            CHECK(owningByValueInitDestroys == 1 and liveOwningByValueInitFrames == 0);
+        }
+
+        liveOwningByValueInitFrames = 0;
+        owningByValueInitDestroys = 0;
+        {
+            auto okTask = makesOwningByValueThrowingInitTask(0);
+            CHECK(liveOwningByValueInitFrames == 1);
+            okTask.handle.resume();
+            CHECK(okTask.handle.done() and okTask.handle.promise().out == 95);
+        }
+        CHECK(owningByValueInitDestroys == 1 and liveOwningByValueInitFrames == 0);
+    }
+#endif
+}
+
+} // namespace audit_round10
+
 } // namespace
 
 int main() {
@@ -4877,5 +6587,8 @@ int main() {
     audit_round5::independentAuditRoundFiveGuardsHold();
     audit_round6::independentAuditRoundSixGuardsHold();
     audit_round7::independentAuditRoundSevenGuardsHold();
+    audit_round8::independentAuditRoundEightGuardsHold();
+    audit_round9::independentAuditRoundNineGuardsHold();
+    audit_round10::independentAuditRoundTenGuardsHold();
     std::cout << "regression guard tests passed\n";
 }

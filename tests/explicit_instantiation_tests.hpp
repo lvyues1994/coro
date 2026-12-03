@@ -7,6 +7,7 @@
 #include "co2/generator.hpp"
 #include "co2/optional.hpp"
 #include "co2/result.hpp"
+#include "co2/sync_wait.hpp"
 #include "co2/task.hpp"
 
 namespace explicit_inst_test {
@@ -79,6 +80,59 @@ struct MovableFromIncompleteFailureReturn {
 };
 
 MovableFromIncompleteFailureReturn failsWithIncompleteHookInOtherTu();
+
+// P2-1：跨翻译单元对仅前置声明的不完整类型左值调用 syncWait（覆盖标量、void 与不可移动结果）。
+struct CrossTuIncompleteSyncOp;
+
+struct CrossTuIntSyncAwaiter {
+    int value;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return value; }
+};
+
+CrossTuIntSyncAwaiter operator_co_await(CrossTuIncompleteSyncOp& op) noexcept;
+CrossTuIntSyncAwaiter operator_co_await(CrossTuIncompleteSyncOp const& op) noexcept;
+
+struct CrossTuIncompleteVoidSyncOp;
+
+struct CrossTuVoidSyncAwaiter {
+    int* touched;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept { ++(*touched); }
+};
+
+CrossTuVoidSyncAwaiter operator_co_await(CrossTuIncompleteVoidSyncOp& op) noexcept;
+
+int waitIncompleteSyncOp(CrossTuIncompleteSyncOp& op);
+int waitIncompleteConstSyncOp(CrossTuIncompleteSyncOp const& op);
+bool waitIncompleteVoidSyncOp(CrossTuIncompleteVoidSyncOp& op);
+
+#if CO2_CPLUSPLUS >= 201703L
+struct CrossTuIncompleteImmovableSyncOp;
+
+struct CrossTuImmovableSyncValue {
+    int value;
+    explicit CrossTuImmovableSyncValue(int const v) noexcept : value{v} {}
+    CrossTuImmovableSyncValue(CrossTuImmovableSyncValue const&) = delete;
+    CrossTuImmovableSyncValue(CrossTuImmovableSyncValue&&) = delete;
+};
+
+struct CrossTuImmovableSyncAwaiter {
+    int value;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    CrossTuImmovableSyncValue await_resume() const noexcept {
+        return CrossTuImmovableSyncValue{value};
+    }
+};
+
+CrossTuImmovableSyncAwaiter
+operator_co_await(CrossTuIncompleteImmovableSyncOp& op) noexcept;
+
+int waitIncompleteImmovableSyncOp(CrossTuIncompleteImmovableSyncOp& op);
+#endif
 
 } // namespace explicit_inst_test
 
