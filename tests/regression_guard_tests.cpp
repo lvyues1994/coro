@@ -5642,12 +5642,16 @@ template <bool ThrowInSuspend> struct ProxyOwnerThrowingInitialTask {
     }
 
     struct ThrowingInitial {
+        static bool readyImpl(std::true_type) noexcept { return false; }
+        static bool readyImpl(std::false_type) { throw 801; }
+        static void suspendImpl(std::true_type) { throw 802; }
+        static void suspendImpl(std::false_type) noexcept {}
+
         bool await_ready() const {
-            if (not ThrowInSuspend) throw 801;
-            return false;
+            return readyImpl(std::integral_constant<bool, ThrowInSuspend>{});
         }
         void await_suspend(Handle) const {
-            if (ThrowInSuspend) throw 802;
+            suspendImpl(std::integral_constant<bool, ThrowInSuspend>{});
         }
         void await_resume() const noexcept {}
     };

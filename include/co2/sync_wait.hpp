@@ -6,12 +6,17 @@
 #include <utility>
 
 #include "co2/as_result.hpp"
+#include "co2/config.hpp"
 #include "co2/contract.hpp"
 #include "co2/coroutine.hpp"
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/late_init.hpp"
 #include "co2/detail/result_storage.hpp"
 #include "co2/task.hpp"
+
+// 使用者的类型里有总是抛出的操作（构造、析构、await_suspend 等）时，它内联进来之后本文件
+// 里排在后面的语句不可达，MSVC 把 C4702 报到这里的行号上；见 config.hpp。
+CO2_DETAIL_MSVC_WARNING_PUSH_DISABLE(4702)
 
 namespace co2 {
 namespace detail {
@@ -452,3 +457,5 @@ detail::RootResult<detail::AwaitResultOf<Awaitable>> syncWait(Awaitable&& awaita
 }
 
 } // namespace co2
+
+CO2_DETAIL_MSVC_WARNING_POP
