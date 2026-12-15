@@ -80,6 +80,22 @@ int main() { return co2::syncWait(twice(21)) == 42 ? 0 : 1; }
 - awaitable 表达式里的**临时对象活不过挂起点**，只有 awaiter 本身被放进帧。awaiter
   不能借用表达式里其他临时对象；`Generator` 因此把 yield 的 prvalue 移进帧保存。
 - `operator co_await` 拼作 `operator_co_await`（C++20 构建下两种拼写都被查找）。
+- 对象返回类型下，`get_return_object()` 的标准规则与 `co2` 约定区分如下：现行 C++20/23 标准及
+  工作草案 `[dcl.fct.def.coroutine]/7` 仅规定 `promise.get_return_object()` 先于
+  `initial_suspend()` 求值；异型/引用返回对象的延后转换（`return gro;`，按 `[stmt.return]/2`
+  执行复制初始化、不含 `explicit` 构造）属于仍在审议中的 **CWG 2563**（2025-05 提议决议，GCC 15、
+  MSVC、Clang trunk 已按此实现），并非既定标准。`co2` 对引用形式的 `get_return_object()` 采用
+  **直接初始化**（`explicit` 构造函数同样可用；当场构造时保留原引用的值类别与 cv 限定）：当返回类型可搬出、
+  交付搬运为 `noexcept`，且析构平凡或“构造返回对象 + `initial_suspend()` 挂起前各步”均为
+  `noexcept` 且 awaiter 可内联入槽时，在 `initial_suspend` 之前直接从该引用构造返回对象；
+  异型可快照代理若不满足上述无异常条件（或 C++17 起返回类型自身不可移动也不可复制），则退回在
+  `initial_suspend` 前保存代理快照（内置数组引用退化为首元素指针，底层数组元素须活到返回对象构造
+  完成，返回对象也不得保存已失效的来源地址）、在 `initial_suspend` 后原位直接初始化返回对象（从快照
+  副本优先按右值构造，没有可用的右值构造时再按左值、`const` 左值）；
+  `promise_type` 或其基类引用、同型非平凡引用及不可拷贝/仅前置声明代理则由编译期断言强制满足上述
+  无异常条件（异型返回下同时禁止按值返回 `promise_type` 或其基类，避免切片或临时副本悬空）。若自定义
+  `initial_suspend` 的 `await_suspend` 或返回对象的代理转换构造已将帧句柄发布给其他线程并发执行，
+  则视为已完成所有权移交，不得再向外抛出异常。
 - 掉出没有 `return_void` 的协程末尾是运行时契约违规，而不是 UB。
 
 ## 返回类型
@@ -104,6 +120,14 @@ auto parent() CO2_BEG(co2::Task<int>, (), co2::Task<int> kept; int a{}; int b{};
 }
 CO2_END
 ```
+
+`Task<T>` 的 `return_value` 以 `CO2_RETURN(e)` 的实参 `e` 直接初始化结果，与
+`std::execution::task` 相同（`CO2_RETURN(e)` 本身只是调用 `promise.return_value(e)`，
+自定义 `promise_type` 仍按各自的形参规则转换）：不要求 `e` 能隐式转换成 `T`，`explicit`
+构造函数与转换函数同样可用——`Task<std::unique_ptr<int>>` 里可以写
+`CO2_RETURN(new int{1})`；花括号列表可以直接写：`CO2_RETURN({1, 2})`。比标准多接受一种
+C++14 兼容写法：同型非 `volatile` 右值不能移动构造 `T`（如删除了移动构造）但能从
+`T const&` 复制时，退回按 `T const&` 复制。
 
 `Task` 的析构销毁帧。**已启动、未完成**的 Task 挂起在某个操作上，销毁它是契约违规；
 未启动或已完成的可随时销毁。
@@ -262,9 +286,12 @@ if (outcome->isStopped()) log("cancelled");
   不存在，续体剩下值、错误码、已停止三个出口。
 - **promise 不需要 `unhandled_exception()`**，与原生编译器在 `-fno-exceptions` 下的
   要求一致。`Generator` 体内不能等待，这种构建里它不会失败。
-- **`get_return_object_on_allocation_failure` 只在 promise 自己的 `operator new` 返回空
-  时生效。** allocator 与全局 `operator new` 以 `bad_alloc` 报告失败，没有异常时接不住，
-  后果由运行时决定（通常是终止）。
+- **分配失败只能以"返回空"报告。** 帧的分配来源——promise 自己的 `operator new`，或者
+  `CO2_BEG_WITH_ALLOCATOR` 传入的 allocator——返回空时，promise 有
+  `get_return_object_on_allocation_failure` 就得到失败对象，没有就是契约违规（不会在
+  空指针上构造帧）。这两条在开着异常时同样成立。以 `bad_alloc` 报告失败的 allocator
+  与全局 `operator new` 在这种构建里接不住，后果由运行时决定（通常是终止）；替换全局
+  `operator new` 让它返回空本身不符合标准。
 
 **同一个程序的所有翻译单元必须用同一个异常开关编译。** 头文件里的内联函数在两种开关下
 是两份不同的定义，混用是静默的 ODR 违规。`CO2_HAS_EXCEPTIONS` 不能手动定义，定义了就
@@ -322,6 +349,29 @@ Task 在调用线程上内联启动，完成时对称转移到一个不占堆的
 抛出。结果是 `bool` 的根不要直接当条件用：`if (co2::syncWait(task))` 判断的是"有没有
 值"，不是值本身。
 
+`syncWait` 也接受 Task 以外的 awaitable（`whenAll(...)`、`JoinHandle`、自定义
+awaiter），在一个临时 Task 里等待它：
+
+- 结果类型是 `await_resume()` 返回类型 decay 之后的类型：返回 `T const&` 的 awaiter
+  得到 `co2::optional<T>`（值的副本）。
+- 右值 awaitable 被移进临时 Task（C++17 起若右值 awaitable 自身不可移动则原地借用）；**左值 awaitable 按引用等待，等待的是它本身，不是
+  副本**。所以 `co2::syncWait(handle)` 对 move-only 的 `JoinHandle` 也能用，等待之后
+  `handle` 的结果已被取走，与 `co_await handle` 相同。一次性的 awaitable 等待一次之后
+  不能再等待（这一点与 `std::execution::sync_wait` 转发参数的语义一致）。在这之前的
+  版本里，左值会被先拷贝一份再等待，move-only 的左值因此编不过。
+
+如果结果类型 `T` 能从 `T const&` 复制，并显式删除了 `T(T&&)`，各入口的支持范围如下。
+
+| 取值方式 | 支持版本 |
+| --- | --- |
+| 直接 `syncWait(Task<T>)`、`syncWait(asResult(Task<T>))`，或通过 `syncWait` 等待返回 `T const&` 的自定义 awaiter | C++14 起 |
+| `syncWait(ValueAwaiter{})`，这个右值 awaiter 的 `await_resume()` 直接按值交出 `T` | C++14 起 |
+| 按左值借用上述按值返回的裸 awaiter、在父协程中等待 `Task<T>`（或 `asResult(Task<T>)`）、从 `fromCallback<T>` 按值取结果 | C++17 起 |
+
+自定义 `operator_co_await()` 时，看它交出的 awaiter 是按值保存还是按引用借用。
+最后一行的入口在库内按值转发结果，C++14 会为这一步选择已删除的移动构造函数。
+C++17 起，同类型纯右值直接构造返回对象。
+
 ### `spawn` / `JoinHandle<T>`
 
 ```cpp
@@ -357,6 +407,9 @@ CO2_AWAIT_SET(all, co2::whenAll(std::move(tasks)));          // std::vector<Task
 有出错的，以时间上第一个错误完成；否则有已停止的，以已停止完成。父的 `stop_token` 转发
 给每个子 Task。子 Task 在等待者的线程上依次内联启动，要并行就让它们各自
 `scheduleOn(pool)`。
+
+`std::vector<Task<T>>` 的形式要求 `T` 可移动构造，这是 `std::vector<T>` 增长时自身的
+要求；删除了移动构造、只能复制的结果类型用变长参数的形式，它给出 tuple。
 
 ### `fromCallback`
 
@@ -545,7 +598,7 @@ ctest --preset debug-gcc`）、`release-bench`（性能基准）。
 
 `-DCO2_TEST_NO_EXCEPTIONS=ON`（或 `no-exceptions` 这个 Preset）给全部测试加上
 `-fno-exceptions -fno-rtti`：依赖 `throw` / `catch` 的用例不参加，差分测试不构建，另外
-多出三个"错误无处可抛"的契约违规测试。CI 在 GCC 与 Clang 上各以 Debug、Release 跑
+多出五个"错误无处可抛"的契约违规测试。CI 在 GCC 与 Clang 上各以 Debug、Release 跑
 一遍。这个选项只为 GCC 与 Clang 准备。
 
 作为子项目使用时链接仅含头文件的 CMake target：

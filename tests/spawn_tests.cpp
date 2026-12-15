@@ -350,6 +350,30 @@ void joinHandlesAreMovable() {
     CHECK(third.join() == 3);
 }
 
+// 借用等待（CO2_AWAIT 左值 JoinHandle）挂起期间移动 JoinHandle（新旧都活着，codex#12）：
+// 等待者记的是任务帧，不是 JoinHandle 里 Task 成员的地址，完成后照样取得到结果。
+auto answerLater() CO2_BEG(co2::Task<int>, ()) { CO2_RETURN(5); }
+CO2_END
+
+auto borrowsTheHandle(co2::JoinHandle<int>& handle)
+    CO2_BEG(co2::Task<int>, (handle), int value{};) {
+    CO2_AWAIT_SET(value, handle); // 左值：借用，不取走所有权
+    CO2_RETURN(value);
+}
+CO2_END
+
+void aJoinHandleMayBeMovedWhileABorrowedAwaitIsSuspended() {
+    co2::ManualExecutor executor;
+    auto handle = co2::spawn(executor, answerLater());
+    auto waiter = borrowsTheHandle(handle);
+    co2::detail::TaskAccess::start(waiter, co2::noop_coroutine()); // 挂在 handle 上
+    CHECK(not co2::detail::TaskAccess::isDone(waiter));
+    auto moved = std::move(handle); // 两个 JoinHandle 都活着
+    executor.run();                 // 被 spawn 的任务完成，恢复等待者
+    CHECK(co2::detail::TaskAccess::isDone(waiter));
+    CHECK(co2::detail::TaskAccess::takeResult(waiter) == 5);
+}
+
 } // namespace
 
 int main() {
@@ -371,5 +395,6 @@ int main() {
     spawnWithAnAlreadyStoppedParentStartsStopped();
     destroyingACompletedJoinHandleDoesNotRequestStop();
     joinHandlesAreMovable();
+    aJoinHandleMayBeMovedWhileABorrowedAwaitIsSuspended();
     return 0;
 }

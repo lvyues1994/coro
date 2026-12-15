@@ -17,7 +17,8 @@ std::atomic<bool> atExpectedFailurePoint{};
 // 预期的违规由 Task 的 await_resume() 报告（task.hpp）。
 void contractViolationHandler(co2::ContractViolation const& violation) {
     auto const expected = atExpectedFailurePoint.load(std::memory_order_acquire) &&
-                          std::strstr(violation.file, "task.hpp") != nullptr;
+                          std::strstr(violation.file, "task.hpp") != nullptr &&
+                          std::strstr(violation.condition, "already taken") != nullptr;
     std::_Exit(expected ? 86 : 87);
 }
 

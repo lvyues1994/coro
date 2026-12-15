@@ -1,0 +1,2 @@
+# CI 在 Windows runner 上用 Git Bash 运行这些脚本：检出时不要换成 CRLF。
+*.sh text eol=lf

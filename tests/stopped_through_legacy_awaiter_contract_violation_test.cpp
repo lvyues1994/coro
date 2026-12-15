@@ -15,7 +15,8 @@ std::atomic<bool> atExpectedFailurePoint{};
 // 根本到不了 Task 的 promise——不算数。
 void contractViolationHandler(co2::ContractViolation const& violation) {
     auto const expected = atExpectedFailurePoint.load(std::memory_order_acquire) &&
-                          std::strstr(violation.file, "task.hpp") != nullptr;
+                          std::strstr(violation.file, "task.hpp") != nullptr &&
+                          std::strstr(violation.condition, "finished stopped") != nullptr;
     std::_Exit(expected ? 86 : 87);
 }
 

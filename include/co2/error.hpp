@@ -9,6 +9,7 @@
 
 #include "co2/config.hpp"
 #include "co2/contract.hpp"
+#include "co2/detail/exception_pointer_slot.hpp"
 
 // co2::Error：一次失败。它要么是一个 std::error_code，要么是一个被捕获的异常
 // （std::exception_ptr）。不分配，不需要 RTTI；错误码的两个字段与 exception_ptr 共用
@@ -101,8 +102,20 @@ struct Error {
     }
 
     Error& operator=(Error other) noexcept {
-        this->~Error();
-        ::new (static_cast<void*>(this)) Error{std::move(other)};
+#if CO2_HAS_EXCEPTIONS
+        if (kind == Kind::exception) captured.~exception_ptr();
+        number = other.number;
+        kind = other.kind;
+        if (kind == Kind::exception) {
+            ::new (static_cast<void*>(&captured))
+                std::exception_ptr{std::move(other.captured)};
+            return *this;
+        }
+#else
+        number = other.number;
+        kind = other.kind;
+#endif
+        category = other.category;
         return *this;
     }
 
@@ -133,22 +146,58 @@ struct Error {
         if (kind == Kind::exception) std::rethrow_exception(captured);
         throw std::system_error{code()};
 #else
-        CO2_CONTRACT_FAIL("an error had to be raised in a build without exceptions; "
-                          "take it as a value with co2::asResult instead");
+        CO2_CONTRACT_FAIL("co2::Error::raise() called in a build without exceptions; "
+                          "take the error as a value with co2::asResult instead");
 #endif
     }
 
   private:
     enum class Kind : unsigned { code, exception };
 
+    // 禁用异常时 exception_ptr 的位置留着同样大小、同样对齐的占位：两种构建下 Error
+    // 的大小、对齐、成员偏移都相同（Itanium 上 exception_ptr 与类别指针一样宽，不留
+    // 也一样大；MSVC 上它是两个指针，不留就是 24 对 16 字节）。
     union {
         std::error_category const* category;
 #if CO2_HAS_EXCEPTIONS
         std::exception_ptr captured;
+#else
+        detail::ExceptionPointerSlot captured;
 #endif
     };
     int number;
     Kind kind;
 };
+
+// 一个错误到了只能靠抛出来交出去的地方：根（syncWait / join）、没有 return_error() 的
+// promise、不认识 await_completion() 的调用方调用了 await_resume()。开着异常时就是
+// error.raise()。禁用异常时报告契约违规，诊断文字与位置都是调用处的，看得出是哪一处、
+// 该怎么改；直接调用 Error::raise() 的则是 raise() 自己那条通用的诊断。message 必须是
+// 字符串字面量。
+#if CO2_HAS_EXCEPTIONS
+#define CO2_DETAIL_RAISE_OR_FAIL(error, message) (error).raise()
+#else
+#define CO2_DETAIL_RAISE_OR_FAIL(error, message)                                       \
+    (static_cast<void>(error), CO2_CONTRACT_FAIL(message " [exceptions are disabled]"))
+#endif
+
+// 布局钉死：两种构建下大小、对齐相同，且与平台上 exception_ptr 的实际大小一致。
+// Error 嵌在 Completion、Result、Task 的 promise 与帧里，它一变，这些都跟着变。
+#if CO2_HAS_EXCEPTIONS
+static_assert(sizeof(std::exception_ptr) == detail::exceptionPointerSize &&
+                  alignof(std::exception_ptr) == alignof(void*),
+              "co2::detail::exceptionPointerSize does not match std::exception_ptr on "
+              "this platform; Error would have different layouts with and without "
+              "exceptions");
+#endif
+static_assert(sizeof(detail::ExceptionPointerSlot) == detail::exceptionPointerSize &&
+                  alignof(detail::ExceptionPointerSlot) == alignof(void*),
+              "the placeholder must have the size and alignment of std::exception_ptr");
+static_assert(sizeof(Error) == (detail::exceptionPointerSize + 2U * sizeof(int) +
+                                alignof(void*) - 1U) /
+                                   alignof(void*) * alignof(void*),
+              "co2::Error must be exception_ptr + two ints, rounded to pointer "
+              "alignment, in both builds");
+static_assert(alignof(Error) == alignof(void*), "co2::Error is pointer-aligned");
 
 } // namespace co2

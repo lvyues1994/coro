@@ -9,6 +9,7 @@
 #include "co2/coroutine.hpp"
 #include "co2/detail/result_storage.hpp"
 #include "co2/detail/uninitialized.hpp"
+#include "co2/detail/value_traits.hpp"
 #include "co2/env.hpp"
 #include "co2/error.hpp"
 #include "co2/just.hpp"
@@ -40,14 +41,17 @@ template <class T> struct AsyncGenerator;
 namespace detail {
 
 template <class T> struct AsyncGeneratorPromise {
-    static_assert(std::is_object<T>::value && not std::is_const<T>::value,
-                  "AsyncGenerator<T> requires a cv-unqualified object type");
+    static_assert(std::is_object<T>::value && not std::is_array<T>::value &&
+                      not std::is_const<T>::value && not std::is_volatile<T>::value,
+                  "AsyncGenerator<T> requires a cv-unqualified non-array object type");
 
     using Handle = coroutine_handle<AsyncGeneratorPromise>;
 
     // 声明构造函数是为了让它不是聚合类型：C++20 起聚合可以用圆括号初始化，协程的第一个
     // 参数若是句柄，就会被拿去初始化 consumer——生成器一开始就像有一个未完成的 next()。
-    AsyncGeneratorPromise() = default;
+    // 用户提供的空构造函数（codex6 扫描）：ramp 以 Promise() 构造 promise，那是值初始化；
+    // = default 时先把整个 promise（含结果存储）清零。成员都有自己的初始化。
+    AsyncGeneratorPromise() noexcept {}
 
     ~AsyncGeneratorPromise() {
         if (ending == Ending::error) failure.destroy();
@@ -81,8 +85,14 @@ template <class T> struct AsyncGeneratorPromise {
 
     FinalAwaiter final_suspend() noexcept { return {}; }
 
+    template <class U = T,
+              class = typename std::enable_if<
+                  CanMoveConstruct<U>::value ||
+                  std::is_copy_constructible<U>::value>::type>
     YieldAwaiter yield_value(T&& value) {
-        stored.emplace(std::move(value));
+        using Source = typename std::conditional<CanMoveConstruct<U>::value,
+                                                 U&&, U const&>::type;
+        stored.emplace(static_cast<Source>(value));
         return {};
     }
 
@@ -107,7 +117,10 @@ template <class T> struct AsyncGeneratorPromise {
 
     // 生产者等待的操作出错 / 已停止（或者它自己 with_error / just_error）：流到此为止。
     void return_error(Error error) noexcept { fail(std::move(error)); }
-    void return_stopped() noexcept { ending = Ending::stopped; }
+    void return_stopped() noexcept {
+        stored.reset();
+        ending = Ending::stopped;
+    }
 
     // 生产者是怎么结束的，由正在等待的那次 next() 取走，只交付一次：之后流只是"结束了"。
     Completion takeEnding() noexcept {
@@ -159,6 +172,7 @@ template <class T> struct AsyncGeneratorPromise {
 
   private:
     void fail(Error error) noexcept {
+        stored.reset();
         failure.construct(std::move(error));
         ending = Ending::error;
     }
@@ -169,12 +183,14 @@ template <class T> struct AsyncGeneratorPromise {
 template <class T> struct AsyncGenerator {
     using promise_type = detail::AsyncGeneratorPromise<T>;
 
+    // 记生产者帧的句柄，不记 AsyncGenerator 包装对象的地址：next() 挂起期间包装对象被
+    // 移动（新旧都活着）时，帧不动，恢复后照样从它取结果。
     struct NextAwaiter {
-        AsyncGenerator* owner;
+        coroutine_handle<promise_type> producer;
 
         bool await_ready() const noexcept {
-            CO2_CONTRACT_CHECK(owner->handle);
-            return owner->handle.promise().finished;
+            CO2_CONTRACT_CHECK(producer);
+            return producer.promise().finished;
         }
 
         // 记下消费者，转移进生产者（首次：从初始挂起点启动；之后：从 yield 点继续）。
@@ -182,27 +198,30 @@ template <class T> struct AsyncGenerator {
         template <class ConsumerPromise>
         coroutine_handle<>
         await_suspend(coroutine_handle<ConsumerPromise> const consumer) noexcept {
-            auto& promise = owner->handle.promise();
+            auto& promise = producer.promise();
             CO2_CONTRACT_CHECK(not promise.consumer);
             promise.stored.reset();
             promise.consumer = consumer;
             detail::inheritStopToken(promise.stopToken, consumer);
-            return owner->handle;
+            return producer;
         }
 
         // 不认识 await_completion() 的调用方直接走到这里：生产者的错误在这里抛出（同样
         // 只抛一次）；已停止没有值可给，是契约违规。
         bool await_resume() {
-            auto& promise = owner->handle.promise();
+            auto& promise = producer.promise();
             using Ending = typename promise_type::Ending;
-            if (promise.ending == Ending::error) promise.takeEnding().error().raise();
+            if (promise.ending == Ending::error)
+                CO2_DETAIL_RAISE_OR_FAIL(promise.takeEnding().error(),
+                                         "a failed co2::AsyncGenerator's next() was awaited "
+                                         "by a caller that does not ask await_completion()");
             CO2_CONTRACT_CHECK(promise.ending != Ending::stopped);
             return not promise.finished;
         }
 
         // 生产者出错或已停止：这一次 next() 以同样的结果完成。
         Completion await_completion() noexcept {
-            return owner->handle.promise().takeEnding();
+            return producer.promise().takeEnding();
         }
     };
 
@@ -228,7 +247,7 @@ template <class T> struct AsyncGenerator {
     explicit operator bool() const noexcept { return static_cast<bool>(handle); }
 
     // 推进到下一个元素：await 结果为 true 时 value() 可用，直到下一次 next()。
-    NextAwaiter next() noexcept { return NextAwaiter{this}; }
+    NextAwaiter next() noexcept { return NextAwaiter{handle}; }
 
     T& value() noexcept {
         CO2_CONTRACT_CHECK(handle && handle.promise().stored.hasValue());

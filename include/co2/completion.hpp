@@ -18,9 +18,7 @@ struct Completion {
     static Completion stopped() noexcept { return Completion{Kind::stopped}; }
 
     static Completion error(Error failure) noexcept {
-        auto completion = Completion{Kind::error};
-        ::new (static_cast<void*>(&completion.failure)) Error{std::move(failure)};
-        return completion;
+        return Completion{ErrorTag{}, std::move(failure)};
     }
 
     Completion(Completion const& other) noexcept : kind{other.kind} {
@@ -34,8 +32,10 @@ struct Completion {
     }
 
     Completion& operator=(Completion other) noexcept {
-        this->~Completion();
-        ::new (static_cast<void*>(this)) Completion{std::move(other)};
+        if (kind == Kind::error) failure.~Error();
+        kind = other.kind;
+        if (kind == Kind::error)
+            ::new (static_cast<void*>(&failure)) Error{std::move(other.failure)};
         return *this;
     }
 
@@ -59,14 +59,22 @@ struct Completion {
     }
 
   private:
+    struct ErrorTag {};
     enum class Kind : unsigned char { value, stopped, error };
 
     explicit Completion(Kind const kind_) noexcept : kind{kind_} {}
+
+    Completion(ErrorTag, Error&& failure_) noexcept
+        : kind{Kind::error}, failure{std::move(failure_)} {}
 
     Kind kind;
     union {
         Error failure;
     };
 };
+
+// 布局钉死（与 Error 一起）：一个字节的种类加上 Error，按 Error 的对齐取整。
+static_assert(sizeof(Completion) == sizeof(Error) + alignof(Error),
+              "co2::Completion must be an Error plus one alignment unit in both builds");
 
 } // namespace co2

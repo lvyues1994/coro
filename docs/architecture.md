@@ -44,18 +44,19 @@ C++14 没有语言级协程。co2 用宏生成的 switch 状态机模拟挂起�
 一个协程一次分配，帧是标准布局对象（`detail::CoroutineFrame`）：
 
 ```
-FrameHeader { destroy, step, done, running }   ← 句柄指向这里（偏移 0）
+FrameHeader { destroy, step, state }          ← 句柄指向这里（偏移 0）
 Promise                                        ← 紧随其后（FramePrefix，固定偏移）
 参数副本（_co2_capture_pack）
 局部（_co2_body）
 程序计数器、局部存活标志
 AwaitSlot（awaiter 槽：默认内联 8 个指针宽度，超出退化为堆）
-Allocator（只有带状态的 allocator 才在帧里留副本）
+Allocator（按需保留调用方分配器的副本）
 ```
 
-帧里没有用不上的固定开销：空的 allocator（`std::allocator`）不占空间，释放时重新构造
-一个；awaiter 槽的内联容量可以按 promise 特化（`detail::AwaitStorageSize`），生成器体内
-禁止 `co_await`，它的槽只有 2 个指针宽度。x86-64 上 `Task<int>(int)` 的帧是 176 字节，
+空的分配器若可无异常默认构造且实例可互换（如 `std::allocator`），帧里省去副本。
+释放时从重建或保存的原分配器重新绑定到帧类型。awaiter 槽的内联容量可以按 promise
+特化（`detail::AwaitStorageSize`）。生成器体内禁止 `co_await`，它的槽只有 2 个指针宽度。
+x86-64 上 `Task<int>(int)` 的帧是 176 字节，
 `Generator<int>(int)` 带一个 `int` 局部是 144 字节。
 
 构造顺序 参数副本 → promise → 局部；销毁顺序 awaiter → 局部 → promise → 参数副本，
@@ -103,8 +104,10 @@ promise 不受影响。
 
 ### 销毁契约（标准规则）
 
-- 帧只能在挂起时销毁；恢复正在运行的协程、销毁正在运行的协程是契约违规（帧头的
-  `running` 位只服务于这条诊断）。
+- 帧只能在挂起时销毁；恢复正在运行的协程、销毁正在运行的协程是契约违规（帧头
+  `state` 的 `running` 状态只服务于这条诊断）。`state` 是一个字节，挂起 = 0、运行中、
+  停在 final suspend point（done）三选一，所以 `resume()` 对每个转移目标的检查只是一次
+  加载加一次与 0 的比较。
 - **挂起在某个操作上的协程不能销毁**：操作持有它的句柄，会在完成时恢复它。取消是
   协作式的（`stop_token`）——请求停止 → 操作提前完成 → 协程走到 final suspend → 拥有者
   销毁。`Task` 把"已启动且未完成时析构"报告为契约违规；`Generator` 体内没有外部操作，
@@ -132,8 +135,9 @@ promise 不受影响。
   `Continuation::setException`、`GeneratorPromise` 里存异常的成员。
 - 把异常接成错误的三处：`asResult` 对 `await_resume()` 的 catch、`Task` 取值时移动构造
   的 catch、`Continuation::operator()` 构造结果时的 catch。
-- 靠接住 `bad_alloc` 触发 `get_return_object_on_allocation_failure` 的那条路；promise
-  的 `operator new` 返回空的那条路保留。
+- 靠接住 `bad_alloc` 触发 `get_return_object_on_allocation_failure` 的那条路。分配来源
+  （promise 的 `operator new` 或 allocator）返回空的那条路保留：有失败对象就交出它，
+  没有就是契约违规。
 
 `Error::raise()` 在这种构建里是契约违规。它只在错误无处可去时被调用：到了根
 （`syncWait` / `join`）、到了没有 `return_error()` 的 promise、或者经由一个只转发标准
@@ -190,8 +194,9 @@ token 的基准：240 → 20 ns/await）。等待者不是 co2 自己的 promise
 
 `stop_source`/`stop_token`/`stop_callback` 与 `[thread.stoptoken]` 逐条一致：一个引用
 计数的状态（`references`/`sources`/`requested` 三个原子量 + 一把互斥锁保护的侵入式
-回调链表）。取消是协作式的：本阶段没有 awaitable 自动响应 stop，Task 体内以
-`token.stop_requested()` 检查；后续的 Event/timer 会注册 `stop_callback` 并提前完成。
+回调链表）。取消是协作式的：协程在 `scheduleOn`、`stopIfRequested()` 等取消点观察令牌并
+以已停止结束，也可在体内以 `token.stop_requested()` 自行检查；后续的 Event/timer 会注册
+`stop_callback` 并提前完成。
 
 ## 执行层
 
@@ -223,7 +228,7 @@ token 的基准：240 → 20 ns/await）。等待者不是 co2 自己的 promise
 ## 线程模型
 
 - 帧内没有同步。同一协程任一时刻只在一个线程上运行；`await_suspend` 交出句柄之后
-  另一线程即可恢复它（生成的代码在调用 `await_suspend` 之前就清掉 `running`）。
+  另一线程即可恢复它（生成的代码在调用 `await_suspend` 之前就把 `state` 设回挂起）。
 - 跨线程可见性由传递句柄的机制负责：`ThreadPool` 本地队列的 release 存储 / acquire
   读取、全局队列的互斥锁、`JoinState`/`SyncWaitState` 的互斥锁。
 - 同步 Task 链、生成器、异步生成器全程单线程，不付任何并发代价。

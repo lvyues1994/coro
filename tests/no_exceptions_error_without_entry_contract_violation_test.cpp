@@ -15,10 +15,12 @@ namespace {
 
 std::atomic<bool> atExpectedFailurePoint{};
 
-// 预期的违规由 Error::raise() 报告（error.hpp）。
+// 预期的违规由恢复点的收尾报告（frame.hpp 的 deliverError），诊断说的是 promise 没有
+// return_error()。
 void contractViolationHandler(co2::ContractViolation const& violation) {
     auto const expected = atExpectedFailurePoint.load(std::memory_order_acquire) &&
-                          std::strstr(violation.file, "error.hpp") != nullptr;
+                          std::strstr(violation.file, "frame.hpp") != nullptr &&
+                          std::strstr(violation.condition, "no return_error()") != nullptr;
     std::_Exit(expected ? 86 : 87);
 }
 

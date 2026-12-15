@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <exception>
+#include <memory>
 #include <new>
 #include <system_error>
 #include <type_traits>
@@ -12,6 +13,7 @@
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/move_only_function.hpp"
 #include "co2/detail/uninitialized.hpp"
+#include "co2/detail/value_traits.hpp"
 #include "co2/env.hpp"
 #include "co2/error.hpp"
 #include "co2/stop_token.hpp"
@@ -77,19 +79,26 @@ template <class T> struct Continuation {
 
     // 就地构造结果并完成等待。T 为 void 时不带参数。T 的构造抛出时记为错误：等待仍然
     // 完成，否则协程会永远挂在这个 await 上（续体已被 claim，不能再调）。
+    //
+    // T 构造好之后，同一完整表达式里的临时对象（隐式转换出的实参、T 的复制 / 移动构造
+    // 函数的默认实参）仍可能析构抛出（codex5 扫描）：built 已为真，先销毁 T 再把异常记为
+    // 错误——异常与值共用存储，不销毁就覆盖了一个活着的 T。与 Task 一样，值写入之后的
+    // 异常取代那个值。
     template <class... Args> void operator()(Args&&... args) const {
         CO2_CONTRACT_CHECK(operation != nullptr);
         operation->claim();
         unsigned outcome = CallbackAwaitable<T>::HasValue;
+        auto built = false;
 #if CO2_HAS_EXCEPTIONS
         try {
-            operation->storage.value.construct(std::forward<Args>(args)...);
+            operation->constructValue(built, std::forward<Args>(args)...);
         } catch (...) {
+            if (built) operation->storage.value.destroy();
             operation->storeException(std::current_exception());
             outcome = CallbackAwaitable<T>::HasException;
         }
 #else
-        operation->storage.value.construct(std::forward<Args>(args)...);
+        operation->constructValue(built, std::forward<Args>(args)...);
 #endif
         operation->complete(outcome);
     }
@@ -149,14 +158,18 @@ template <class T> struct CallbackAwaitable {
     CallbackAwaitable& operator=(CallbackAwaitable const&) = delete;
     CallbackAwaitable& operator=(CallbackAwaitable&&) = delete;
 
-    // 值一般在 await_resume 里被取走；留在这里的只有 take 时移动构造抛出的那一份。
-    // error_code 平凡析构；捕获的异常被取走之后留下的 exception_ptr 仍要析构。
+    // 值与异常一般在 await_resume / await_completion 里已被取走并清除标志；只有取走时移动
+    // 构造抛出或未消费即销毁的冷路径才会落进 destroyRemaining。冷路径独立成非内联辅助：热路径
+    // 析构只剩一次位测试，同时避免 GCC -O3 -fno-elide-constructors 在临时对象析构处因无法跨
+    // 原子加载折叠状态而误报 -Wmaybe-uninitialized。
     ~CallbackAwaitable() {
         auto const flags = state.load(std::memory_order_relaxed);
-        if ((flags & HasValue) != 0U) storage.value.destroy();
 #if CO2_HAS_EXCEPTIONS
-        if ((flags & HasException) != 0U) storage.exception.~exception_ptr();
+        constexpr unsigned activeStorageMask = HasValue | HasException;
+#else
+        constexpr unsigned activeStorageMask = HasValue;
 #endif
+        if ((flags & activeStorageMask) != 0U) destroyRemaining(flags);
     }
 
     bool await_ready() const noexcept { return false; }
@@ -164,6 +177,8 @@ template <class T> struct CallbackAwaitable {
     // initiate 抛出时异常按标准落进协程体（等待者被视为已恢复）。
     template <class Parent>
     bool await_suspend(coroutine_handle<Parent> const awaiting) {
+        CO2_CONTRACT_CHECK(
+            (state.fetch_or(Started, std::memory_order_relaxed) & Started) == 0U);
         waiter = awaiting;
         initiate(Continuation<T>{this}, detail::stopTokenOf(awaiting));
         // 续体已经到了：不挂起，内联继续。acquire 与 complete() 的 release 配对，让
@@ -175,15 +190,22 @@ template <class T> struct CallbackAwaitable {
     // 可给，是契约违规。
     T await_resume() {
         auto const flags = state.load(std::memory_order_relaxed);
-        if ((flags & (HasCode | HasException)) != 0U) takeError(flags).raise();
+        if ((flags & (HasCode | HasException)) != 0U)
+            CO2_DETAIL_RAISE_OR_FAIL(takeError(flags),
+                                     "a failed co2::fromCallback / CallbackAwaitable was "
+                                     "awaited by a caller that does not ask "
+                                     "await_completion()");
         CO2_CONTRACT_CHECK((flags & HasValue) != 0U);
         return take(std::is_void<T>{});
     }
 
-    // 这次等待是怎么结束的。出错与已停止由恢复点交给等待它的协程。
+    // 这次等待是怎么结束的。出错与已停止由恢复点交给等待它的协程，与值一样只可取走一次。
     Completion await_completion() noexcept {
         auto const flags = state.load(std::memory_order_relaxed);
-        if ((flags & Stopped) != 0U) return Completion::stopped();
+        if ((flags & Stopped) != 0U) {
+            state.fetch_and(~Stopped, std::memory_order_relaxed);
+            return Completion::stopped();
+        }
         if ((flags & (HasCode | HasException)) != 0U)
             return Completion::error(takeError(flags));
         return Completion::value();
@@ -198,7 +220,8 @@ template <class T> struct CallbackAwaitable {
     //   HasCode       storage.code 里有一个错误码
     //   HasException  storage.exception 里有一个捕获的异常
     //   Stopped       操作以已停止完成，storage 里什么也没有
-    // 后四个是结果，互斥，与 Completed 一起、以 release 发布。
+    //   Started       await_suspend 已进入——禁止二次等待或启动后移动
+    // 值、错误与已停止四个标志互斥，与 Completed 一起、以 release 发布。
     enum : unsigned {
         Armed = 1U,
         Completed = 2U,
@@ -206,7 +229,8 @@ template <class T> struct CallbackAwaitable {
         HasValue = 8U,
         HasCode = 16U,
         HasException = 32U,
-        Stopped = 64U
+        Stopped = 64U,
+        Started = 128U
     };
 
     // 结果的三种形态共用的存储，自己不带标记。
@@ -217,9 +241,19 @@ template <class T> struct CallbackAwaitable {
         detail::Uninitialized<T> value;
         std::error_code code;
 #if CO2_HAS_EXCEPTIONS
-        std::exception_ptr exception;
+        detail::Uninitialized<std::exception_ptr> exception;
 #endif
     };
+
+    // 成功路径：Storage 的构造函数没有激活任何成员，先在 value 的位置默认初始化一个
+    // Uninitialized<T>（平凡默认构造，不清零、没有运行期代价）使它成为活动成员，再在
+    // 其中构造 T。直接对未激活的成员调用 construct() 是在生存期之外调用成员函数。
+    // built 在构造 T 的同一个完整表达式里置位，见 Continuation::operator()。
+    template <class... Args> void constructValue(bool& built, Args&&... args) {
+        auto* const slot = ::new (static_cast<void*>(std::addressof(storage.value)))
+            detail::Uninitialized<T>;
+        slot->constructNoting(built, std::forward<Args>(args)...);
+    }
 
     // 续体只能调用一次。
     void claim() noexcept {
@@ -237,8 +271,18 @@ template <class T> struct CallbackAwaitable {
 
     // 圆括号是有意的：泛型 T 上花括号可能选中 initializer_list 构造函数。移动构造抛出
     // 时对象保留、HasValue 不清，析构函数仍会清理。
-    T take(std::false_type) {
+    detail::TakenValue<T> take(std::false_type) {
+        return takeImpl(detail::CanMoveConstruct<T>{});
+    }
+
+    T takeImpl(std::true_type) {
         T result(std::move(storage.value.get()));
+        dropValue();
+        return result;
+    }
+
+    detail::TakenValue<T> takeImpl(std::false_type) {
+        T const result(storage.value.get());
         dropValue();
         return result;
     }
@@ -250,21 +294,41 @@ template <class T> struct CallbackAwaitable {
         state.fetch_and(~HasValue, std::memory_order_relaxed);
     }
 
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    void destroyRemaining(unsigned const flags) noexcept {
+        if ((flags & HasValue) != 0U) storage.value.destroy();
+#if CO2_HAS_EXCEPTIONS
+        if ((flags & HasException) != 0U) storage.exception.destroy();
+#endif
+    }
+
 #if CO2_HAS_EXCEPTIONS
     void storeException(std::exception_ptr error) noexcept {
-        ::new (static_cast<void*>(&storage.exception))
-            std::exception_ptr{std::move(error)};
+        auto* const slot = ::new (static_cast<void*>(std::addressof(storage.exception)))
+            detail::Uninitialized<std::exception_ptr>;
+        slot->construct(std::move(error));
     }
 #endif
 
-    // 把存着的错误交出去，只可一次。捕获的异常被移走，留下的空壳由析构函数清理。
+    // 把存着的错误交出去，只可一次。捕获的异常搬走后当场析构并清除标志，与 dropValue 对齐。
     Error takeError(unsigned const flags) noexcept {
 #if CO2_HAS_EXCEPTIONS
-        if ((flags & HasException) != 0U) return Error{std::move(storage.exception)};
+        if ((flags & HasException) != 0U) {
+            Error taken{std::move(storage.exception.get())};
+            storage.exception.destroy();
+            state.fetch_and(~HasException, std::memory_order_relaxed);
+            return taken;
+        }
 #else
         static_cast<void>(flags);
 #endif
-        return Error{storage.code};
+        Error const taken{storage.code};
+        state.fetch_and(~HasCode, std::memory_order_relaxed);
+        return taken;
     }
 
     Initiate initiate;
@@ -277,10 +341,10 @@ template <class T> struct CallbackAwaitable {
 
 namespace detail {
 
-template <class T, class F>
+template <class T, class F, class Decayed = typename std::decay<F>::type>
 auto acceptsStopToken(int)
-    -> decltype(std::declval<F&>()(std::declval<Continuation<T>>(),
-                                   std::declval<stop_token>()),
+    -> decltype(static_cast<void>(std::declval<Decayed&>()(
+                    std::declval<Continuation<T>>(), std::declval<stop_token>())),
                 std::true_type{});
 
 template <class, class> std::false_type acceptsStopToken(long);
@@ -292,6 +356,13 @@ typename CallbackAwaitable<T>::Initiate wrapInitiate(F&& initiate, std::true_typ
 
 template <class T, class F> struct IgnoreStopToken {
     typename std::decay<F>::type initiate;
+
+    template <class Source,
+              class = typename std::enable_if<not std::is_same<
+                  typename std::decay<Source>::type, IgnoreStopToken>::value>::type>
+    explicit IgnoreStopToken(Source&& initiate_)
+        : initiate(std::forward<Source>(initiate_)) {}
+
     void operator()(Continuation<T> continuation, stop_token) {
         initiate(std::move(continuation));
     }
@@ -299,8 +370,10 @@ template <class T, class F> struct IgnoreStopToken {
 
 template <class T, class F>
 typename CallbackAwaitable<T>::Initiate wrapInitiate(F&& initiate, std::false_type) {
+    if (::co2::detail::isEmptyCallable<F>(initiate))
+        return typename CallbackAwaitable<T>::Initiate{};
     return typename CallbackAwaitable<T>::Initiate{
-        IgnoreStopToken<T, F>{std::forward<F>(initiate)}};
+        IgnoreStopToken<T, F>(std::forward<F>(initiate))};
 }
 
 } // namespace detail

@@ -43,7 +43,7 @@ struct JoinCompletion {
     JoinState* state;
 
     explicit JoinCompletion(JoinState& state_) noexcept
-        : header{&noopDestroy, &complete, false, false}, state{&state_} {}
+        : header{&noopDestroy, &complete, FrameState::suspended}, state{&state_} {}
 
     coroutine_handle<> handle() noexcept {
         return coroutine_handle<>::from_address(&header);
@@ -70,6 +70,7 @@ struct JoinState {
     coroutine_handle<> detachedFrame;
     bool ready{};
     bool detached{};
+    bool activeConsumer{}; // join() 或 co_await 正在等待或正在读取结果
     stop_source source;
     // stop_callback 不可移动，用 LateInit（与 WhenAllState 一致）而不是 ResultStorage：
     // 后者的移动构造对它无法实例化。必须晚于 source 构造、先于它析构。
@@ -101,25 +102,52 @@ inline FrameHeader* JoinCompletion::complete(FrameHeader* const header) {
 
 struct JoinHandleAccess;
 
+struct JoinConsumerRelease {
+    JoinState* state;
+    ~JoinConsumerRelease() {
+        if (state == nullptr) return;
+        std::lock_guard<std::mutex> lock{state->mutex};
+        state->activeConsumer = false;
+    }
+};
+
 // 等待 JoinHandle：不拥有任何东西。就绪判断放在 await_suspend 里，只拿一次锁。
+// 记任务帧，不记 JoinHandle 里 Task 成员的地址：借用等待挂起期间 JoinHandle 被移动
+// （新旧都活着）时，帧不动，等待者照样取得到结果。
 template <class T> struct JoinAwaiter {
     JoinState* state;
-    Task<T>* task;
+    coroutine_handle<TaskPromise<T>> frame;
 
     bool await_ready() const noexcept { return false; }
 
     bool await_suspend(coroutine_handle<> const awaiting) noexcept {
         std::lock_guard<std::mutex> lock{state->mutex};
+        CO2_CONTRACT_CHECK(not state->activeConsumer);
+        state->activeConsumer = true;
         if (state->ready) return false;
-        CO2_CONTRACT_CHECK(not state->waiter);
         state->waiter = awaiting;
         return true;
     }
 
-    T await_resume() { return TaskAccess::takeResult(*task); }
+    T await_resume() { return take(); }
 
     // 被 spawn 的 Task 出错或已停止：等待它的协程以同样的结果结束。
-    Completion await_completion() noexcept { return TaskAccess::completionOf(*task); }
+    Completion await_completion() noexcept {
+        auto completion = TaskAccess::completionOfFrame(frame);
+        if (not completion.isValue()) {
+            std::lock_guard<std::mutex> lock{state->mutex};
+            state->activeConsumer = false;
+        }
+        return completion;
+    }
+
+  private:
+    TakenValue<T> take() {
+        JoinConsumerRelease release{state};
+        return TaskAccess::takeForwardedResultOf(frame);
+    }
+
+    friend struct ::co2::JoinHandle<T>;
 };
 
 } // namespace detail
@@ -172,8 +200,11 @@ template <class T> struct JoinHandle {
         CO2_CONTRACT_CHECK(state != nullptr);
         {
             std::unique_lock<std::mutex> lock{state->mutex};
+            CO2_CONTRACT_CHECK(not state->activeConsumer);
+            state->activeConsumer = true;
             state->completed.wait(lock, [this] { return state->ready; });
         }
+        detail::JoinConsumerRelease release{state};
         return detail::TaskAccess::takeRootResult(task);
     }
 
@@ -185,7 +216,7 @@ template <class T> struct JoinHandle {
         return awaiter().await_suspend(awaiting);
     }
 
-    T await_resume() { return awaiter().await_resume(); }
+    T await_resume() { return awaiter().take(); }
 
     Completion await_completion() noexcept { return awaiter().await_completion(); }
 
@@ -197,7 +228,7 @@ template <class T> struct JoinHandle {
 
     detail::JoinAwaiter<T> awaiter() noexcept {
         CO2_CONTRACT_CHECK(state != nullptr);
-        return detail::JoinAwaiter<T>{state, &task};
+        return detail::JoinAwaiter<T>{state, detail::TaskAccess::frameOf(task)};
     }
 
     void reset() noexcept {
@@ -208,8 +239,9 @@ template <class T> struct JoinHandle {
         auto destroyNow = false;
         {
             std::lock_guard<std::mutex> lock{state->mutex};
-            // 借用本 handle 的等待者还挂着：销毁 handle 会让它恢复时访问已销毁的对象。
-            CO2_CONTRACT_CHECK(not state->waiter);
+            // 借用本 handle 的等待者（co_await 或 join()）仍在等待或取结果：此时销毁
+            // handle 会让对方访问已销毁的对象。
+            CO2_CONTRACT_CHECK(not state->waiter && not state->activeConsumer);
             if (state->ready) {
                 destroyNow = true;
             } else {

@@ -1,10 +1,12 @@
 #pragma once
 
+#include <type_traits>
 #include <utility>
 
 #include "co2/config.hpp"
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/awaitable.hpp"
+#include "co2/detail/value_traits.hpp"
 
 // co2::unstoppable(awaitable)：对被包住的操作隐藏停止请求
 // （std::execution::unstoppable 在 co2 里的拼写）。
@@ -28,11 +30,30 @@
 namespace co2 {
 namespace detail {
 
+struct UnstoppableLaunch {};
+
 template <class Inner> struct UnstoppableAwaiter {
+  private:
+    using InnerSource =
+        typename std::conditional<CanMoveConstruct<Inner>::value, Inner&&,
+                                  Inner const&>::type;
+
+  public:
     Inner inner;
 
-    auto await_ready() -> decltype(std::declval<Inner&>().await_ready()) {
-        return inner.await_ready();
+    template <class Awaitable>
+    explicit UnstoppableAwaiter(UnstoppableLaunch, Awaitable&& awaitable)
+        : inner(::co2::detail::getAwaiter(std::forward<Awaitable>(awaitable))) {}
+
+    UnstoppableAwaiter(UnstoppableAwaiter&& other) noexcept(
+        IsNothrowConstructible<Inner, InnerSource>::value)
+        : inner(static_cast<InnerSource>(other.inner)) {}
+
+    UnstoppableAwaiter& operator=(UnstoppableAwaiter&&) = delete;
+
+    auto await_ready()
+        -> decltype(static_cast<bool>(std::declval<Inner&>().await_ready())) {
+        return static_cast<bool>(inner.await_ready());
     }
 
     template <class Promise>
@@ -42,7 +63,8 @@ template <class Inner> struct UnstoppableAwaiter {
     }
 
     auto await_resume() -> decltype(std::declval<Inner&>().await_resume()) {
-        return inner.await_resume();
+        using Result = decltype(std::declval<Inner&>().await_resume());
+        return ForwardAwaitResume<Result>::call(inner);
     }
 
     // 内层有这个成员时才有：被包住的操作怎么结束的，原样转发。
@@ -55,13 +77,13 @@ template <class Inner> struct UnstoppableAwaiter {
 } // namespace detail
 
 // unstoppable(x) 的返回类型。Awaitable 对右值是值类型（拥有 x），对左值是引用类型。
+// 保持聚合类型：显式构造 Unstoppable<Ready const&>{Ready{}} 时保留聚合临时对象生命周期延长。
 template <class Awaitable> struct Unstoppable {
     Awaitable awaitable;
 
     detail::UnstoppableAwaiter<detail::AwaiterOf<Awaitable>> operator_co_await() && {
-        return detail::UnstoppableAwaiter<detail::AwaiterOf<Awaitable>>{
-            detail::AwaiterOf<Awaitable>{
-                detail::getAwaiter(std::forward<Awaitable>(awaitable))}};
+        return detail::UnstoppableAwaiter<detail::AwaiterOf<Awaitable>>(
+            detail::UnstoppableLaunch{}, std::forward<Awaitable>(awaitable));
     }
 };
 

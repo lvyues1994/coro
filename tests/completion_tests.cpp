@@ -755,9 +755,315 @@ void syncWaitOfAsResultHandsTheOutcomeToOrdinaryCode() {
     CHECK(plain.has_value() && plain->value() == 7);
 }
 
+auto endsStopped() CO2_BEG(co2::Task<int>, ()) {
+    CO2_AWAIT(co2::just_stopped());
+    CO2_RETURN(0);
+}
+CO2_END
+
+auto endsWithAnError() CO2_BEG(co2::Task<int>, ()) {
+    CO2_AWAIT(co2::just_error(sample::Errc::gone));
+    CO2_RETURN(0);
+}
+CO2_END
+
+template <class T> bool isTaken(co2::Task<T> const& task) {
+    return co2::detail::TaskAccess::stateOf(task) == co2::detail::TaskState::empty;
+}
+
+// 值、错误、已停止都只可取走一次：每条取结果的路径取走之后，Task 都不再有结果。
+void everyWayOfTakingAnOutcomeTakesItOnce() {
+    using co2::detail::TaskAccess;
+    {
+        auto task = endsStopped();
+        TaskAccess::start(task, co2::noop_coroutine());
+        CHECK(TaskAccess::isDone(task));
+        CHECK(TaskAccess::takeOutcome(task).isStopped());
+        CHECK(isTaken(task));
+    }
+    {
+        auto task = endsStopped();
+        TaskAccess::start(task, co2::noop_coroutine());
+        CHECK(TaskAccess::completionOf(task).isStopped());
+        CHECK(isTaken(task));
+    }
+    {
+        auto task = endsStopped();
+        TaskAccess::start(task, co2::noop_coroutine());
+        CHECK(not TaskAccess::takeRootResult(task).has_value());
+        CHECK(isTaken(task));
+    }
+    {
+        auto task = endsWithAnError();
+        TaskAccess::start(task, co2::noop_coroutine());
+        CHECK(TaskAccess::completionOf(task).hasError());
+        CHECK(isTaken(task));
+    }
+#if CO2_HAS_EXCEPTIONS
+    {
+        auto task = endsWithAnError();
+        TaskAccess::start(task, co2::noop_coroutine());
+        auto thrown = false;
+        try {
+            TaskAccess::rethrowError(task);
+        } catch (std::system_error const& error) {
+            thrown = error.code() == sample::Errc::gone;
+        }
+        CHECK(thrown);
+        CHECK(isTaken(task));
+    }
+#endif
+}
+
+#if CO2_HAS_EXCEPTIONS
+// asResult 接住发起阶段的异常（codex#8）：await_ready / await_suspend 抛出的异常与
+// await_resume 抛出的一样变成错误，不越过 asResult。三种 await_suspend 返回类型都测。
+
+struct ThrowsFromAwaitReady {
+    bool await_ready() const { throw std::runtime_error{"ready"}; }
+    void await_suspend(co2::coroutine_handle<>) noexcept {}
+    int await_resume() { return 1; }
+};
+
+struct ThrowsFromVoidAwaitSuspend {
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(co2::coroutine_handle<>) {
+        throw std::runtime_error{"void-suspend"};
+    }
+    int await_resume() { return 1; }
+};
+
+struct ThrowsFromBoolAwaitSuspend {
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(co2::coroutine_handle<>) {
+        throw std::runtime_error{"bool-suspend"};
+    }
+    int await_resume() { return 1; }
+};
+
+struct ThrowsFromHandleAwaitSuspend {
+    bool await_ready() const noexcept { return false; }
+    co2::coroutine_handle<> await_suspend(co2::coroutine_handle<>) {
+        throw std::runtime_error{"handle-suspend"};
+    }
+    int await_resume() { return 1; }
+};
+
+// 不抛出时返回 false / 等待者自己：归一后的返回类型不能改变"不挂起"的意思。
+struct DeclinesToSuspend {
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(co2::coroutine_handle<>) noexcept { return false; }
+    int await_resume() { return 5; }
+};
+
+struct TransfersBackToTheAwaiter {
+    bool await_ready() const noexcept { return false; }
+    co2::coroutine_handle<> await_suspend(co2::coroutine_handle<> self) noexcept {
+        return self;
+    }
+    int await_resume() { return 6; }
+};
+
+std::string messageOf(co2::Result<int> const& result) {
+    if (not result.hasError()) return "<no error>";
+    try {
+        std::rethrow_exception(result.error().exception());
+    } catch (std::runtime_error const& e) {
+        return e.what();
+    } catch (...) {
+        return "<unexpected exception>";
+    }
+}
+
+auto launchFailuresBecomeErrors(std::vector<std::string>& messages)
+    CO2_BEG(co2::Task<>, (messages), co2::optional<co2::Result<int>> result;) {
+    CO2_AWAIT_SET(result, co2::asResult(ThrowsFromAwaitReady{}));
+    messages.push_back(messageOf(*result));
+    CO2_AWAIT_SET(result, co2::asResult(ThrowsFromVoidAwaitSuspend{}));
+    messages.push_back(messageOf(*result));
+    CO2_AWAIT_SET(result, co2::asResult(ThrowsFromBoolAwaitSuspend{}));
+    messages.push_back(messageOf(*result));
+    CO2_AWAIT_SET(result, co2::asResult(ThrowsFromHandleAwaitSuspend{}));
+    messages.push_back(messageOf(*result));
+    CO2_AWAIT_SET(result, co2::asResult(DeclinesToSuspend{}));
+    messages.push_back(result->hasValue() ? std::to_string(result->value()) : "<error>");
+    CO2_AWAIT_SET(result, co2::asResult(TransfersBackToTheAwaiter{}));
+    messages.push_back(result->hasValue() ? std::to_string(result->value()) : "<error>");
+}
+CO2_END
+
+void asResultCatchesExceptionsThrownWhileStartingTheOperation() {
+    std::vector<std::string> messages;
+    co2::syncWait(launchFailuresBecomeErrors(messages));
+    std::vector<std::string> const expected{
+        "ready", "void-suspend", "bool-suspend", "handle-suspend", "5", "6"};
+    CHECK(messages == expected);
+
+    // 根上直接 syncWait：异常同样被接成错误，而不是从 syncWait 抛出。
+    auto const root = co2::syncWait(co2::asResult(ThrowsFromVoidAwaitSuspend{}));
+    CHECK(root.has_value() && messageOf(*root) == "void-suspend");
+}
+
+// 取得内层 awaiter 也在捕获范围内（codex2#7）：operator_co_await 抛出、或它交出的
+// awaiter 搬进帧时移动构造抛出，都变成错误，而不是越过 asResult 抛进等待者。
+struct ThrowsWhileGettingTheAwaiter {
+    co2::suspend_never operator_co_await() && { throw std::runtime_error{"get-awaiter"}; }
+};
+
+struct MoveThrows {
+    MoveThrows() = default;
+    MoveThrows(MoveThrows&&) { throw std::runtime_error{"move-awaiter"}; }
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) noexcept {}
+    int await_resume() { return 1; }
+};
+
+struct HandsOutAnAwaiterWhoseMoveThrows {
+    MoveThrows operator_co_await() && { return MoveThrows{}; }
+};
+
+std::string messageOf(co2::Result<void> const& result) {
+    if (not result.hasError()) return "<no error>";
+    try {
+        std::rethrow_exception(result.error().exception());
+    } catch (std::runtime_error const& e) {
+        return e.what();
+    } catch (...) {
+        return "<unexpected exception>";
+    }
+}
+
+auto gettingTheAwaiterFails(std::vector<std::string>& messages)
+    CO2_BEG(co2::Task<>, (messages), co2::optional<co2::Result<void>> nothing;
+            co2::optional<co2::Result<int>> number;) {
+    CO2_AWAIT_SET(nothing, co2::asResult(ThrowsWhileGettingTheAwaiter{}));
+    messages.push_back(messageOf(*nothing));
+    CO2_AWAIT_SET(number, co2::asResult(HandsOutAnAwaiterWhoseMoveThrows{}));
+    messages.push_back(messageOf(*number));
+}
+CO2_END
+
+void asResultCatchesExceptionsThrownWhileGettingTheAwaiter() {
+    std::vector<std::string> messages;
+    co2::syncWait(gettingTheAwaiterFails(messages));
+    CHECK((messages == std::vector<std::string>{"get-awaiter", "move-awaiter"}));
+
+    auto const root = co2::syncWait(co2::asResult(ThrowsWhileGettingTheAwaiter{}));
+    CHECK(root.has_value() && messageOf(*root) == "get-awaiter");
+}
+#endif
+
+// asResult 的内层 awaiter 放在联合里由包装手工管理：每个构造出来的内层恰好析构一次，
+// 开不开异常都一样。
+int liveInnerAwaiters = 0;
+
+struct CountedAwaiter {
+    CountedAwaiter() noexcept { ++liveInnerAwaiters; }
+    CountedAwaiter(CountedAwaiter&&) noexcept { ++liveInnerAwaiters; }
+    CountedAwaiter& operator=(CountedAwaiter&&) = delete;
+    ~CountedAwaiter() { --liveInnerAwaiters; }
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(co2::coroutine_handle<>) noexcept { return false; }
+    int await_resume() { return 3; }
+};
+
+struct HandsOutACountedAwaiter {
+    CountedAwaiter operator_co_await() && { return CountedAwaiter{}; }
+};
+
+auto awaitsCountedAwaiters(int& sum)
+    CO2_BEG(co2::Task<>, (sum), co2::optional<co2::Result<int>> number;) {
+    CO2_AWAIT_SET(number, co2::asResult(CountedAwaiter{}));
+    sum += number->value();
+    CO2_AWAIT_SET(number, co2::asResult(HandsOutACountedAwaiter{}));
+    sum += number->value();
+}
+CO2_END
+
+void asResultDestroysEveryInnerAwaiterItBuilt() {
+    auto sum = 0;
+    co2::syncWait(awaitsCountedAwaiters(sum));
+    CHECK(sum == 6);
+    CHECK(liveInnerAwaiters == 0);
+}
+
+// awaitable 所在命名空间里有个无关的同名函数 getAwaiter（codex3#2）：库内部的调用
+// 写全限定名，不经 ADL 选中它。非模板的同名函数比库里的函数模板更匹配，若混进候选
+// 就会胜出，asResult 等到的值会从 3 变成 9。
+namespace adl {
+
+struct Ready {
+    int value;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const { return value; }
+};
+
+struct Producer {
+    Ready operator_co_await() && { return Ready{3}; }
+};
+
+Ready getAwaiter(Producer&&) { return Ready{9}; }
+
+} // namespace adl
+
+auto awaitsAProducer(int& plain, int& wrapped)
+    CO2_BEG(co2::Task<>, (plain, wrapped), co2::optional<co2::Result<int>> result;) {
+    CO2_AWAIT_SET(plain, adl::Producer{});
+    CO2_AWAIT_SET(result, co2::asResult(adl::Producer{}));
+    wrapped = result->value();
+}
+CO2_END
+
+void anUnrelatedGetAwaiterInTheAwaitablesNamespaceIsIgnored() {
+    // 不限定的调用经 ADL 确实会找到它，而且胜过库里的模板。
+    CHECK(getAwaiter(adl::Producer{}).value == 9);
+    auto plain = 0;
+    auto wrapped = 0;
+    co2::syncWait(awaitsAProducer(plain, wrapped));
+    CHECK(plain == 3);
+    CHECK(wrapped == 3);
+    auto const root = co2::syncWait(co2::asResult(adl::Producer{}));
+    CHECK(root.has_value() && root->value() == 3);
+}
+
+#if CO2_CPLUSPLUS >= 201703L
+// operator_co_await 按值交出一个删除了移动构造、只能复制的 awaiter（codex3#3）。C++17
+// 起纯右值直接初始化 asResult 的内层，不需要移动；包装搬进帧时退回复制。C++14 中
+// 下面的 return CopyOnlyAwaiter{} 会选中已删除的移动构造函数。
+struct CopyOnlyAwaiter {
+    CopyOnlyAwaiter() = default;
+    CopyOnlyAwaiter(CopyOnlyAwaiter const&) = default;
+    CopyOnlyAwaiter(CopyOnlyAwaiter&&) = delete;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int await_resume() const { return 4; }
+};
+
+struct HandsOutACopyOnlyAwaiter {
+    CopyOnlyAwaiter operator_co_await() && { return CopyOnlyAwaiter{}; }
+};
+
+auto awaitsACopyOnlyAwaiter(int& sum)
+    CO2_BEG(co2::Task<>, (sum), co2::optional<co2::Result<int>> number;) {
+    CO2_AWAIT_SET(number, co2::asResult(HandsOutACopyOnlyAwaiter{}));
+    sum += number->value();
+}
+CO2_END
+
+void asResultAcceptsAnAwaiterThatCanOnlyBeCopied() {
+    auto sum = 0;
+    co2::syncWait(awaitsACopyOnlyAwaiter(sum));
+    CHECK(sum == 4);
+    auto const root = co2::syncWait(co2::asResult(HandsOutACopyOnlyAwaiter{}));
+    CHECK(root.has_value() && root->value() == 4);
+}
+#endif
+
 } // namespace
 
 int main() {
+    everyWayOfTakingAnOutcomeTakesItOnce();
     aStoppedAwaitEndsTheCoroutine();
     aFailedAwaitDeliversTheErrorToThePromise();
     aValueCompletionContinuesAsUsual();
@@ -790,5 +1096,14 @@ int main() {
     asResultTurnsEveryCompletionIntoAValue();
     asResultWrapsAnyAwaitable();
     syncWaitOfAsResultHandsTheOutcomeToOrdinaryCode();
+#if CO2_HAS_EXCEPTIONS
+    asResultCatchesExceptionsThrownWhileStartingTheOperation();
+    asResultCatchesExceptionsThrownWhileGettingTheAwaiter();
+#endif
+    asResultDestroysEveryInnerAwaiterItBuilt();
+    anUnrelatedGetAwaiterInTheAwaitablesNamespaceIsIgnored();
+#if CO2_CPLUSPLUS >= 201703L
+    asResultAcceptsAnAwaiterThatCanOnlyBeCopied();
+#endif
     return 0;
 }

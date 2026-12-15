@@ -17,10 +17,12 @@ namespace {
 
 std::atomic<bool> atExpectedFailurePoint{};
 
-// 预期的违规由 Error::raise() 报告（error.hpp）。
+// 预期的违规由 Task 的 await_resume() 报告（task.hpp），诊断说的是调用方不问
+// await_completion()。
 void contractViolationHandler(co2::ContractViolation const& violation) {
     auto const expected = atExpectedFailurePoint.load(std::memory_order_acquire) &&
-                          std::strstr(violation.file, "error.hpp") != nullptr;
+                          std::strstr(violation.file, "task.hpp") != nullptr &&
+                          std::strstr(violation.condition, "does not ask await_completion()") != nullptr;
     std::_Exit(expected ? 86 : 87);
 }
 

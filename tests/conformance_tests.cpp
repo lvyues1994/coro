@@ -3,16 +3,22 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "co2/async_generator.hpp"
 #include "co2/coroutine.hpp"
+#include "co2/generator.hpp"
+#include "co2/sync_wait.hpp"
+#include "co2/task.hpp"
 #include "trace.hpp"
 
 namespace {
@@ -961,6 +967,74 @@ void explicitAllocatorIsUsedForTheFrame() {
     CHECK(stats.deallocations == 1);
 }
 
+// 没有 promise operator new、有 get_return_object_on_allocation_failure 的 promise，帧由
+// 调用方的 allocator 分配，allocator 以返回空报告失败（禁用异常的工程里常见；开着异常时
+// 也照样接受）：拿到失败对象，而不是在空指针上构造帧。
+template <class Value> struct NullOnDemandAllocator {
+    using value_type = Value;
+    bool* failNext;
+    explicit NullOnDemandAllocator(bool& failNext_) noexcept : failNext{&failNext_} {}
+    template <class U>
+    NullOnDemandAllocator(NullOnDemandAllocator<U> const& other) noexcept
+        : failNext{other.failNext} {}
+    Value* allocate(std::size_t const count) noexcept {
+        if (*failNext) return nullptr;
+        return static_cast<Value*>(std::malloc(count * sizeof(Value)));
+    }
+    void deallocate(Value* const pointer, std::size_t) noexcept { std::free(pointer); }
+    template <class U> struct rebind { using other = NullOnDemandAllocator<U>; };
+};
+
+struct FallibleTask {
+    struct promise_type {
+        static FallibleTask get_return_object_on_allocation_failure() noexcept {
+            return FallibleTask{nullptr};
+        }
+        FallibleTask get_return_object() noexcept {
+            return FallibleTask{co2::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        co2::suspend_always initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept {}
+#endif
+    };
+
+    co2::coroutine_handle<promise_type> handle;
+
+    explicit FallibleTask(co2::coroutine_handle<promise_type> const handle_) noexcept
+        : handle{handle_} {}
+    FallibleTask(FallibleTask&& other) noexcept : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    FallibleTask(FallibleTask const&) = delete;
+    FallibleTask& operator=(FallibleTask const&) = delete;
+    FallibleTask& operator=(FallibleTask&&) = delete;
+    ~FallibleTask() {
+        if (handle) handle.destroy();
+    }
+};
+
+auto fallibleAllocated(NullOnDemandAllocator<unsigned char> allocator)
+    CO2_BEG_WITH_ALLOCATOR(FallibleTask, allocator, ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+void anAllocatorReturningNullYieldsTheFailureObject() {
+    auto failNext = false;
+    {
+        auto task = fallibleAllocated(NullOnDemandAllocator<unsigned char>{failNext});
+        CHECK(static_cast<bool>(task.handle));
+        task.handle.resume();
+        CHECK(task.handle.done());
+    }
+    failNext = true;
+    auto const failed = fallibleAllocated(NullOnDemandAllocator<unsigned char>{failNext});
+    CHECK(not failed.handle);
+}
+
 // ---------------------------------------------------------------------------
 // 成员函数协程（CO2_BEG_MEMBER）。标准把隐式对象参数当作第一个协程参数：promise 的
 // 构造函数先收到 *this（左值），然后才是其余参数。协程体是局部类的成员函数，访问不到
@@ -1260,6 +1334,234 @@ void localsAndReferenceParametersSurviveSuspension() {
     CHECK(external == 20);
 }
 
+// ---------------------------------------------------------------------------
+// [stmt.return.coroutine]：co_return 先调 return_value / return_void，再 goto
+// final-suspend——体内仍存活的局部（栈上的、帧上的）全部在 final_suspend 之前、按声明的
+// 逆序析构。尤其是栈上局部的析构函数仍能读帧上局部，final_suspend 不挂起时帧此时
+// 还没有释放。
+
+std::vector<std::string> returnOrderEvents;
+
+struct ReturnOrderTask {
+    struct promise_type {
+        struct FinalAwaiter {
+            bool await_ready() const noexcept {
+                returnOrderEvents.emplace_back("final_suspend");
+                return true;
+            }
+            void await_suspend(co2::coroutine_handle<>) const noexcept {}
+            void await_resume() const noexcept {}
+        };
+
+        ReturnOrderTask get_return_object() noexcept { return {}; }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        FinalAwaiter final_suspend() noexcept { return {}; }
+        void return_void() noexcept { returnOrderEvents.emplace_back("return_void"); }
+#if CO2_HAS_EXCEPTIONS
+        void unhandled_exception() noexcept { std::abort(); }
+#endif
+    };
+};
+
+struct NamedLocal {
+    explicit NamedLocal(char const* name_, NamedLocal const* peer_ = nullptr) noexcept
+        : name{name_}, peer{peer_} {}
+    NamedLocal(NamedLocal const&) = delete;
+    NamedLocal& operator=(NamedLocal const&) = delete;
+    ~NamedLocal() {
+        std::string event = std::string{"~"} + name;
+        // 读的是帧上的另一个局部：帧若已释放，这里就是释放后使用（ASan 下直接报错）。
+        if (peer != nullptr) event += std::string{" sees "} + peer->name;
+        returnOrderEvents.push_back(event);
+    }
+
+    char const* name;
+    NamedLocal const* peer;
+};
+
+auto returnsFromANestedScope(bool early)
+    CO2_BEG(ReturnOrderTask, (early), NamedLocal frameLocal{"frame-local"};) {
+    NamedLocal outer{"outer", &frameLocal};
+    {
+        NamedLocal inner{"inner", &frameLocal};
+        if (early) CO2_RETURN();
+    }
+    returnOrderEvents.emplace_back("end of body");
+}
+CO2_END
+
+void coReturnDestroysEveryLocalBeforeFinalSuspend() {
+    returnOrderEvents.clear();
+    returnsFromANestedScope(true);
+    std::vector<std::string> const early{"return_void", "~inner sees frame-local",
+                                         "~outer sees frame-local", "~frame-local",
+                                         "final_suspend"};
+    CHECK(returnOrderEvents == early);
+
+    // 流出函数体的末尾：局部同样全部先于 final_suspend 析构。
+    returnOrderEvents.clear();
+    returnsFromANestedScope(false);
+    std::vector<std::string> const natural{"~inner sees frame-local", "end of body",
+                                           "~outer sees frame-local", "return_void",
+                                           "~frame-local", "final_suspend"};
+    CHECK(returnOrderEvents == natural);
+}
+
+// ---------------------------------------------------------------------------
+// await 表达式里的临时对象（设计稿 D10）：标准让它们活到 await_resume 之后；co2 只把
+// awaiter 放进帧，其余临时对象在 if 条件结束时析构——但至少要活过构造 awaiter 与第一次
+// await_ready（codex2#1）。
+//
+// 只记事件、比较先后，不读临时对象本身（codex3#6）：若析构又提前到 await_ready 之前，
+// 在 await_ready 里读它就是读已经析构的对象，测试自身成了未定义行为。
+
+std::vector<std::string> temporaryEvents;
+
+struct TemporaryInTheAwaitExpression {
+    TemporaryInTheAwaitExpression() = default;
+    TemporaryInTheAwaitExpression(TemporaryInTheAwaitExpression const&) = delete;
+    TemporaryInTheAwaitExpression&
+    operator=(TemporaryInTheAwaitExpression const&) = delete;
+    ~TemporaryInTheAwaitExpression() { temporaryEvents.emplace_back("~temporary"); }
+};
+
+struct LoggingAwaiter {
+    bool ready;
+
+    bool await_ready() const {
+        temporaryEvents.emplace_back("await_ready");
+        return ready;
+    }
+    bool await_suspend(co2::coroutine_handle<>) const noexcept { return false; }
+    int await_resume() const {
+        temporaryEvents.emplace_back("await_resume");
+        return 1;
+    }
+};
+
+LoggingAwaiter awaiterWithATemporary(TemporaryInTheAwaitExpression const&,
+                                     bool const ready) {
+    return LoggingAwaiter{ready};
+}
+
+auto awaitsWithATemporary(bool ready) CO2_BEG(co2::Task<int>, (ready), int value = 0;) {
+    CO2_AWAIT_SET(value, awaiterWithATemporary(TemporaryInTheAwaitExpression{}, ready));
+    CO2_RETURN(value);
+}
+CO2_END
+
+void temporariesInTheAwaitExpressionOutliveAwaitReady() {
+    for (auto const ready : {true, false}) {
+        temporaryEvents.clear();
+        CHECK(*co2::syncWait(awaitsWithATemporary(ready)) == 1);
+        std::vector<std::string> const expected{"await_ready", "~temporary",
+                                                "await_resume"};
+        CHECK(temporaryEvents == expected);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// promise 的两种存放方式（见 coroutine_handle.hpp 的 PromiseStorage）：标准布局的
+// promise 是 union 成员，按名字访问；其余的放在字节数组里、经 launder 取回。两条路径
+// 上 promise 都由帧构造与销毁，句柄与 promise 互相换算得到的是同一个对象。
+
+static_assert(std::is_standard_layout<co2::Task<int>::promise_type>::value &&
+                  std::is_standard_layout<co2::Task<>::promise_type>::value &&
+                  std::is_standard_layout<co2::Generator<int>::promise_type>::value &&
+                  std::is_standard_layout<co2::AsyncGenerator<int>::promise_type>::value,
+              "the library's promises take the launder-free path");
+
+int mixedAccessPromisesAlive = 0;
+
+template <bool StandardLayout> struct LayoutProbe;
+
+template <bool StandardLayout> struct LayoutProbePromise;
+
+// 公有与私有数据成员混用：不是标准布局。
+template <> struct LayoutProbePromise<false> {
+    LayoutProbePromise() noexcept { ++mixedAccessPromisesAlive; }
+    ~LayoutProbePromise() { --mixedAccessPromisesAlive; }
+    LayoutProbe<false> get_return_object() noexcept;
+    co2::suspend_always initial_suspend() noexcept { return {}; }
+    co2::suspend_always final_suspend() noexcept { return {}; }
+    void return_value(int v) noexcept { value = v; }
+#if CO2_HAS_EXCEPTIONS
+    void unhandled_exception() noexcept { std::abort(); }
+#endif
+    int value{};
+    int tag() const noexcept { return marker; }
+
+  private:
+    int marker{7};
+};
+
+template <> struct LayoutProbePromise<true> {
+    LayoutProbePromise() noexcept { ++mixedAccessPromisesAlive; }
+    ~LayoutProbePromise() { --mixedAccessPromisesAlive; }
+    LayoutProbe<true> get_return_object() noexcept;
+    co2::suspend_always initial_suspend() noexcept { return {}; }
+    co2::suspend_always final_suspend() noexcept { return {}; }
+    void return_value(int v) noexcept { value = v; }
+#if CO2_HAS_EXCEPTIONS
+    void unhandled_exception() noexcept { std::abort(); }
+#endif
+    int value{};
+};
+
+static_assert(not std::is_standard_layout<LayoutProbePromise<false>>::value,
+              "this promise takes the byte-array path");
+static_assert(std::is_standard_layout<LayoutProbePromise<true>>::value,
+              "this promise takes the union path");
+
+template <bool StandardLayout> struct LayoutProbe {
+    using promise_type = LayoutProbePromise<StandardLayout>;
+    co2::coroutine_handle<promise_type> handle;
+};
+
+LayoutProbe<false> LayoutProbePromise<false>::get_return_object() noexcept {
+    return {co2::coroutine_handle<LayoutProbePromise>::from_promise(*this)};
+}
+
+LayoutProbe<true> LayoutProbePromise<true>::get_return_object() noexcept {
+    return {co2::coroutine_handle<LayoutProbePromise>::from_promise(*this)};
+}
+
+auto probeNonStandardLayout(int v) CO2_BEG(LayoutProbe<false>, (v)) {
+    CO2_AWAIT(co2::suspend_always{});
+    CO2_RETURN(v + 1);
+}
+CO2_END
+
+auto probeStandardLayout(int v) CO2_BEG(LayoutProbe<true>, (v)) {
+    CO2_AWAIT(co2::suspend_always{});
+    CO2_RETURN(v + 2);
+}
+CO2_END
+
+void checkProbeTag(LayoutProbePromise<false> const& promise) { CHECK(promise.tag() == 7); }
+void checkProbeTag(LayoutProbePromise<true> const&) {}
+
+template <class Probe> void runLayoutProbe(Probe probe, int const expected) {
+    using Promise = typename Probe::promise_type;
+    auto const handle = probe.handle;
+    CHECK(mixedAccessPromisesAlive == 1);
+    auto& promise = handle.promise();
+    CHECK(co2::coroutine_handle<Promise>::from_promise(promise) == handle);
+    CHECK(&co2::coroutine_handle<Promise>::from_address(handle.address()).promise() ==
+          &promise);
+    handle.resume();
+    handle.resume();
+    CHECK(handle.done() && handle.promise().value == expected);
+    checkProbeTag(handle.promise());
+    handle.destroy();
+    CHECK(mixedAccessPromisesAlive == 0);
+}
+
+void promisesOfEitherLayoutLiveInTheFrame() {
+    runLayoutProbe(probeNonStandardLayout(40), 41);
+    runLayoutProbe(probeStandardLayout(40), 42);
+}
+
 } // namespace
 
 int main() {
@@ -1294,9 +1596,13 @@ int main() {
     handleRoundTripsThroughPromiseAndAddress();
     promiseOperatorNewAndAllocationFailureAreHonored();
     explicitAllocatorIsUsedForTheFrame();
+    anAllocatorReturningNullYieldsTheFailureObject();
     memberCoroutinesReceiveTheObjectAsTheirFirstParameter();
     memberCoroutinesAcceptAnExplicitAllocator();
     byValueParametersAreMovedIntoTheFrameExactlyOnce();
     overAlignedFramesAreAlignedOnEveryAllocationPath();
     localsAndReferenceParametersSurviveSuspension();
+    coReturnDestroysEveryLocalBeforeFinalSuspend();
+    promisesOfEitherLayoutLiveInTheFrame();
+    temporariesInTheAwaitExpressionOutliveAwaitReady();
 }

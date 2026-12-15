@@ -35,7 +35,11 @@
 #if defined(CO2_HAS_EXCEPTIONS)
 #error "CO2_HAS_EXCEPTIONS follows the compiler's exception switch; do not define it"
 #endif
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+// __EXCEPTIONS 只给老 GCC（5 以前没有 __cpp_exceptions）用。Clang 也定义它，但含义是
+// "某种异常开着"：Objective-C++ 下 -fexceptions -fno-cxx-exceptions 时它有定义、
+// __cpp_exceptions 没有，C++ 的 try / throw 用不了。
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) ||                                \
+    (defined(__GNUC__) && !defined(__clang__) && defined(__EXCEPTIONS))
 #define CO2_HAS_EXCEPTIONS 1
 #else
 #define CO2_HAS_EXCEPTIONS 0
@@ -60,6 +64,10 @@
 // DSL 展开的 switch 状态机在 co_return 之后必然留下不可达的 break / 收尾语句，GCC 与
 // Clang 不报，MSVC /W4 报 C4702。dsl.hpp 用这两个宏把生成的函数包起来。`number` 可以是
 // 空格分隔的多个编号。
+//
+// C4702 的另一个来源是使用者的类型：某个操作（构造、析构、await_suspend 等）总是抛出时，
+// 它内联进库的模板之后，排在后面的语句就不可达，警告报在库头文件的行号上，使用者改不了。
+// 出现过这种情况的头文件整个包在这两个宏里。
 #if defined(_MSC_VER) && !defined(__clang__)
 #define CO2_DETAIL_MSVC_WARNING_PUSH_DISABLE(number)                                   \
     __pragma(warning(push)) __pragma(warning(disable : number))
@@ -85,3 +93,30 @@
 #else
 #define CO2_DETAIL_FALLTHROUGH static_cast<void>(0)
 #endif
+
+// std::launder 与 __cpp_lib_launder 都在 <new> 里。放在这里、无条件包含，而不是夹在上面
+// 某个 #if 分支里：C++14 下 launderPointer 也要编译，只是不用 launder。
+#include <new>
+
+namespace co2 {
+namespace detail {
+
+// 从字节缓冲（unsigned char[]、帧里的存储）取回其中用 placement new 构造的对象。
+// C++17 起 reinterpret_cast<T*>(bytes) 得到的指针并不指向那个对象（两者不可指针互转），
+// 按标准要经 std::launder 才能访问——对任何 T 都是如此，不只是含 const 或引用成员的
+// 类型。主流编译器目前不会因为缺少它误编译，这是规范层面的加固。C++14 没有 launder，
+// 也没有这条规则，退化为恒等函数。
+//
+// 它不是免费的：GCC 对 launder 的结果做不了存储转发与别名分析。热路径上只在取回对象
+// 时调用一次、之后复用引用，能不经字节存储的地方（union 成员、new 表达式的结果）就不
+// 调用，见 FrameCore 的"launder 的次数"。
+template <class T> inline T* launderPointer(T* const pointer) noexcept {
+#if defined(__cpp_lib_launder) && __cpp_lib_launder >= 201606L
+    return std::launder(pointer);
+#else
+    return pointer;
+#endif
+}
+
+} // namespace detail
+} // namespace co2

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -319,6 +320,57 @@ void throwingResultConstructorCompletesTheAwaitWithTheException() {
     }
     CHECK(thrown);
 }
+
+// T 构造好之后，同一完整表达式里的临时对象析构抛出（codex5 扫描）：T 的构造函数只接受
+// Ticket const&，续体收到的是 Source，转换出的 Ticket 在 T 构造好之后析构并抛出。T 要被
+// 销毁，异常照常交付——之前异常写进与值共用的存储，覆盖了活着的 T。
+int liveFromTicket = 0;
+bool ticketThrows = false;
+
+struct TicketSource {};
+
+struct Ticket {
+    Ticket(TicketSource) noexcept {} // 有意隐式
+    Ticket(Ticket const&) noexcept = default;
+    Ticket& operator=(Ticket const&) = delete;
+    ~Ticket() noexcept(false) {
+        if (ticketThrows) {
+            ticketThrows = false;
+            throw ExpectedError{};
+        }
+    }
+};
+
+struct FromTicket {
+    FromTicket(Ticket const&) noexcept { ++liveFromTicket; } // 有意隐式
+    FromTicket(FromTicket&&) noexcept { ++liveFromTicket; }
+    FromTicket& operator=(FromTicket const&) = delete;
+    ~FromTicket() { --liveFromTicket; }
+};
+
+auto resultFromATicket()
+    CO2_BEG(co2::Task<int>, (), co2::detail::ResultStorage<FromTicket> got;) {
+    CO2_AWAIT_AS_SET(got, co2::CallbackAwaitable<FromTicket>,
+                     co2::fromCallback<FromTicket>(
+                         [](co2::Continuation<FromTicket> done) {
+                             ticketThrows = true;
+                             done(TicketSource{});
+                         }));
+    CO2_RETURN(0);
+}
+CO2_END
+
+void aThrowingConversionTemporaryDestroysTheConstructedResult() {
+    liveFromTicket = 0;
+    bool thrown = false;
+    try {
+        static_cast<void>(co2::syncWait(resultFromATicket()));
+    } catch (ExpectedError const&) {
+        thrown = true;
+    }
+    CHECK(thrown);
+    CHECK(liveFromTicket == 0);
+}
 #endif
 
 // ---------------------------------------------------------------------------
@@ -627,10 +679,42 @@ void continuationCanBeStoredAndInvokedLater() {
     CHECK(co2::detail::TaskAccess::takeResult(task) == 42);
 }
 
+// 接收 stop_token 的 initiate 返回非 void 值时照常忽略返回值；超对齐的闭包落到堆上时
+// 必须保持其对齐要求。
+struct alignas(64) OverAlignedInitiate {
+    int value;
+    int operator()(co2::Continuation<int> done, co2::stop_token) const {
+        auto const address = reinterpret_cast<std::uintptr_t>(this);
+        CHECK(address % 64U == 0U);
+        done(value);
+        return value;
+    }
+};
+
+auto viaNonVoidAndOverAlignedInitiate()
+    CO2_BEG(co2::Task<int>, (), int first{}; int second{};) {
+    CO2_AWAIT_AS_SET(
+        first, co2::CallbackAwaitable<int>,
+        co2::fromCallback<int>([](co2::Continuation<int> done, co2::stop_token) {
+            done(20);
+            return 999;
+        }));
+    CO2_AWAIT_AS_SET(second, co2::CallbackAwaitable<int>,
+                     co2::fromCallback<int>(OverAlignedInitiate{22}));
+    CO2_RETURN(first + second);
+}
+CO2_END
+
+void initiateMayReturnNonVoidAndBeOverAligned() {
+    for (int round = 0; round < 16; ++round)
+        CHECK(co2::syncWait(viaNonVoidAndOverAlignedInitiate()) == 42);
+}
+
 } // namespace
 
 int main() {
     synchronousCompletionDoesNotSuspend();
+    initiateMayReturnNonVoidAndBeOverAligned();
     voidContinuationTakesNoArguments();
     resultsAreConstructedInPlaceAndMovedOut();
     asynchronousCompletionResumesOnTheCallbackThread();
@@ -640,6 +724,7 @@ int main() {
     exceptionsFromInitiateAreDeliveredIntoTheCoroutine();
     setExceptionIsRethrownByAwaitResume();
     throwingResultConstructorCompletesTheAwaitWithTheException();
+    aThrowingConversionTemporaryDestroysTheConstructedResult();
 #endif
     resultIsConstructedOnceAndDestroyedOnce();
 #if CO2_HAS_EXCEPTIONS
