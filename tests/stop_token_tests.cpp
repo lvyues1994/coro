@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "co2/detail/uninitialized.hpp"
 #include "co2/stop_token.hpp"
 
 namespace {
@@ -141,6 +142,26 @@ void callbackMayDestroyItselfWhileRunning() {
     CHECK(source.request_stop());
     CHECK(calls == 1);
     CHECK(self == nullptr);
+}
+
+void callbackMayDestroyItselfOnAnotherThread() {
+    co2::stop_source source;
+    co2::detail::Uninitialized<co2::stop_callback<>> slot;
+    std::atomic<bool> ready{false};
+    int calls = 0;
+    std::thread requester{[&] {
+        // 只安排执行时机；必须由登记本身发布析构所需的全部状态，不能靠测试代为同步。
+        while (not ready.load(std::memory_order_relaxed))
+            std::this_thread::yield();
+        source.request_stop();
+    }};
+    slot.construct(source.get_token(), [&] {
+        ++calls;
+        slot.destroy();
+    });
+    ready.store(true, std::memory_order_relaxed);
+    requester.join();
+    CHECK(calls == 1);
 }
 
 void destructorWaitsForACallbackRunningOnAnotherThread() {
@@ -287,6 +308,7 @@ int main() {
     copiesShareTheState();
     nestedRequestsAndRegistrationsInsideCallbacks();
     callbackMayDestroyItselfWhileRunning();
+    callbackMayDestroyItselfOnAnotherThread();
     destructorWaitsForACallbackRunningOnAnotherThread();
     concurrentRegistrationAndRequestNeverDoubleInvokeOrLose();
     callbackMayReleaseEveryOtherReferenceIncludingTheRequestingSource();
