@@ -47,8 +47,13 @@ namespace detail {
 // 整数：CO2_AWAIT 展开出的 case 标签必须能隐式转换成所在 switch 的条件类型，
 // 而作用域枚举不能隐式转换成任何别的类型——挂起点一旦落进协程体里用户自己的 switch，
 // 就是编译错误，而不是等到恢复时才发现标签绑错了 switch。
-// 指定底层类型后声明即为完整类型。不要加 {}：Clang 12 会对空枚举定义的每个 case 报 -Wswitch。
+#if defined(__clang__) && __clang_major__ < 13
+// Clang 12 对空枚举定义的每个 case 报 -Wswitch。指定底层类型后，声明即为完整类型。
 enum class SuspendPoint : unsigned;
+#else
+// MSVC 对只有声明的枚举做 switch 会报 C4064。
+enum class SuspendPoint : unsigned {};
+#endif
 
 // 帧内 awaiter 槽的内联容量（字节）。默认是 CO2_AWAIT_STORAGE_SIZE；一个 promise 的全部
 // awaiter 都是已知的小类型时（例如生成器：体内禁止 co_await）可以特化得更小，省掉每个帧

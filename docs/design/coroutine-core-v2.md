@@ -515,9 +515,10 @@ harden、trampoline 账本、每帧原子门闩、每次异步等待 1～2 次�
   时机与标准相同。`Generator<T&>` / `Generator<T const&>` yield 左值时仍只记地址。
 - **D12 `switch` 语句**：挂起点不能出现在协程体自己的 `switch` 语句里——`CO2_AWAIT` /
   `CO2_YIELD` 展开出的 `case` 标签属于最近一层 switch，写在用户的 switch 里就绑错了
-  地方。状态机用 `enum class SuspendPoint : unsigned;` 声明挂起点类型。它已是完整类型，
-  不写空的枚举定义，避免 Clang 12 对行号生成的标签报 `-Wswitch`。作用域枚举不能隐式
-  转换成用户 switch 的条件类型，标签绑错仍是**编译错误**
+  地方。挂起点类型 `detail::SuspendPoint` 是底层类型为 `unsigned` 的作用域枚举。
+  Clang 13 以前只给出声明，避免空枚举定义触发 `-Wswitch`；其余编译器保留定义，
+  因为 MSVC 对只有声明的枚举报 C4064。两种写法都不能隐式转换成用户 switch 的条件类型，
+  标签绑错仍是**编译错误**
   （`tests/await_inside_switch_compile_fail_test.cpp`）。需要分支时用 `if`/`else`，或把
   等待放到 switch 之外。
 - **D13 成员函数与 `this`**：标准把隐式对象参数当作第一个协程参数（promise 构造能
