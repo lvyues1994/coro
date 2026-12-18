@@ -64,6 +64,34 @@ jobs:
         if: failure()
         run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
 
+  # Clang 12 的 -Wswitch 会拒绝空枚举定义上的挂起点标签。正常挂起要能编译运行，
+  # 挂起点落进用户自己的 switch 则必须编译失败。
+  clang12-suspend-points:
+    name: clang++-12 suspend points
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-12
+
+      - name: Check suspend points in C++14 and C++17
+        run: |
+          for std in 14 17; do
+            cmake -S . -B "build-$std" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+              -DCMAKE_CXX_COMPILER=clang++-12 -DCO2_TEST_CXX_STANDARD="$std"
+            cmake --build "build-$std" --target co2-scheduler-tests \
+              co2-await-inside-switch-compile-fail-test-control 2>&1 | tee -a "$CO2_CI_LOG"
+            ctest --test-dir "build-$std" --output-on-failure --timeout 120 --no-tests=error \
+              -R '^co2-(scheduler-tests|await-inside-switch-compile-fail-test)$' 2>&1 | tee -a "$CO2_CI_LOG"
+          done
+
+      - name: Report failure
+        if: failure()
+        run: bash .github/scripts/report-failure.sh "$CO2_CI_LOG"
+
   # 库的最低要求是 C++14（上面的 build 作业）。这里用更新的标准把测试再编一遍、跑一遍：
   # 新标准带来的规则变化（弃用、C++20 的圆括号聚合初始化……）要在这里暴露，而不是在
   # 使用者那里。
