@@ -324,10 +324,10 @@ template <class Callback> struct stop_callback : private detail::StopCallbackNod
   private:
     void attach() {
         if (not token.stop_possible()) return; // 永远不会被请求：不注册
-        if (token.state->tryRegister(this)) {
-            registered = true;
-            return;
-        }
+        // tryRegister 解锁后，另一线程就能在回调中销毁本节点。先置位，登记成功后不再访问它。
+        registered = true;
+        if (token.state->tryRegister(this)) return;
+        registered = false;
         invokeThunk(this); // 已经请求过：在当前线程上同步执行
     }
 
